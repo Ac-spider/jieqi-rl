@@ -4,13 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jieqi-rl"
-version = "0.1.0"
-description = "Outcome-only reinforcement learning and information-safe search for Jieqi"
+version = "0.2.0"
+description = "Self-play reinforcement learning and information-safe search for Jieqi"
 requires-python = ">=3.11"
 dependencies = ["numpy>=1.26", "torch>=2.3"]
 
 [project.optional-dependencies]
 test = ["pytest>=8"]
+# A C++ toolchain from pip for machines without g++ or clang++.
+zig = ["ziglang>=0.13"]
 
 [project.scripts]
 jieqi-train = "jieqi_rl.train:main"

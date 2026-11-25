@@ -1,7 +1,9 @@
 """Arena regressions for UCI privacy, process faults and paired reporting."""
 
+from dataclasses import asdict
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 from jieqi_rl.evaluation import (
@@ -113,6 +115,26 @@ class EvaluationTest(unittest.TestCase):
             self.assertEqual((first["a_color"], second["a_color"]), (0, 1))
             self.assertEqual((len(first["moves"]), len(second["moves"])), (2, 2))
         self.assertEqual(len({first["deal"] for first, _ in pairs}), 2)
+
+    def test_model_players_stay_legal_and_sampling_follows_its_seed(self):
+        import torch
+        from jieqi_rl.model import ModelConfig, PolicyValueNet
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "model.pt"
+            net = PolicyValueNet(ModelConfig.small())
+            torch.save(dict(model_config=asdict(net.config), model=net.state_dict()), path)
+            settings = Settings(pairs=1, seed=5, max_plies=12, movetime_ms=5000)
+            sampled, direct = Competitor(f"sample:{path}", settings), Competitor(f"direct:{path}", settings)
+            summary = evaluate(sampled, direct, settings)["summary"]
+            self.assertEqual(summary["technical_by_player"], {"a": {}, "b": {}})
+            self.assertEqual(summary["ply_limits"], 2)
+            with Game(3) as game, sampled.player(1) as first, sampled.player(1) as same, sampled.player(2) as other:
+                obs = game.observe()
+                moves = [first(obs) for _ in range(16)]
+                self.assertEqual(moves, [same(obs) for _ in range(16)])
+                self.assertNotEqual(moves, [other(obs) for _ in range(16)])
+                self.assertTrue(set(moves) <= set(obs.legal_actions))
 
     def test_summary_excludes_unpaired_faults(self):
         pairs = [

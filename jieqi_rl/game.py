@@ -2,7 +2,7 @@
 
 from collections import Counter
 import ctypes as ct
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import cache
 import os
 from pathlib import Path
@@ -26,6 +26,10 @@ from jieqi.setup import (  # noqa: E402
 
 _COLORS = (Color.RED, Color.BLACK)
 _KIND_INDEX = {kind: index for index, kind in enumerate(POOL_KINDS)}
+# Compact history codes shared with the model. Kind is a StrEnum, so either key type works.
+KIND_CODES = {kind: code for code, kind in enumerate("RNBACPK", start=1)}
+UNKNOWN_CAPTURE = 8  # Something was captured, but this viewer never learns what.
+EVENT_BYTES = 6
 _OUTCOMES = {
     GameStatus.ONGOING: None,
     GameStatus.DRAW: 0,
@@ -53,6 +57,17 @@ def action_code(token: str) -> int:
     return square(token[:2]) * 90 + square(token[2:])
 
 
+def pack_event(move: ObservedMove) -> bytes:
+    """One observed move as origin, destination, black actor, reveal, capture and dark-capture bytes."""
+    captured = KIND_CODES.get(move.captured_identity, 0)
+    if move.captured and not captured:
+        captured = UNKNOWN_CAPTURE
+    return bytes((
+        move.origin, move.destination, move.actor == "black",
+        KIND_CODES.get(move.revealed_mover, 0), captured, move.captured_was_hidden,
+    ))
+
+
 @dataclass(frozen=True, slots=True)
 class Observation:
     """Observable history plus absolute-board coordinates and draw counters."""
@@ -66,6 +81,8 @@ class Observation:
     in_check: bool = False
     position_occurrences: int = 1
     viewer: int | None = None
+    # ``history`` packed with pack_event as the game advances, so encoders need not walk it again.
+    packed_history: bytes | None = field(default=None, compare=False, repr=False)
 
     def protocol_moves(self, pad_reveals: bool = False) -> tuple[str, ...]:
         tokens = []
@@ -94,6 +111,15 @@ class _Rules(NativeRules):
             raise RuntimeError("Rebuild the search-capable referee with scripts/bootstrap_referee.py.") from error
         clone.argtypes = [ct.c_void_p, ct.POINTER(ct.c_void_p), ct.POINTER(ct.c_char), ct.c_size_t]
         clone.restype = ct.c_int
+
+    def legal_actions(self, board: str, side: Color) -> tuple[int, ...]:
+        """Legal moves as action IDs, skipping the upstream coordinate-string round trip."""
+        output = (ct.c_uint16 * 8100)()
+        count = ct.c_size_t()
+        self._call("jq_legal_moves", *self._board_args(board, side), output, len(output), ct.byref(count))
+        if count.value > len(output):
+            raise RuntimeError("native move count exceeded output capacity")
+        return tuple(output[:count.value])
 
 
 @cache
@@ -134,6 +160,7 @@ class Game:
         initial_pools = tuple(PoolKnowledge(color, INVENTORY, sum(INVENTORY), 0) for color in _COLORS)
         self._pools = (initial_pools, initial_pools)
         self._histories = ((), ())
+        self._packed = (b"", b"")
         self._observations = {}
         self._legality = None
 
@@ -146,6 +173,11 @@ class Game:
         """Completed result from the red player's perspective."""
         return _OUTCOMES[self._snapshot.status]
 
+    @property
+    def truth(self) -> str:
+        """The board with every dark piece's identity shown. Referee-only: never give it to a player."""
+        return "".join(piece.code(reveal=True) if piece else "." for piece in self._record.board)
+
     def observe(self, viewer: int | None = None) -> Observation:
         self._native._open()
         viewer = self.turn if viewer is None else viewer
@@ -154,16 +186,14 @@ class Game:
         if viewer not in self._observations:
             snapshot = self._snapshot
             if self._legality is None:
-                legal = (
-                    tuple(map(action_code, self._rules.legal_moves(snapshot.board, snapshot.turn)))
-                    if self.outcome is None else ()
-                )
+                legal = self._rules.legal_actions(snapshot.board, snapshot.turn) if self.outcome is None else ()
                 self._legality = legal, self._rules.in_check(snapshot.board, snapshot.turn)
             legal, in_check = self._legality
             self._observations[viewer] = Observation(
                 turn=self.turn, board=snapshot.board, history=self._histories[viewer], pools=self._pools[viewer],
                 no_capture_plies=snapshot.no_capture_plies, legal_actions=legal, in_check=in_check,
                 position_occurrences=self._occurrences[(snapshot.board, snapshot.turn)], viewer=viewer,
+                packed_history=self._packed[viewer],
             )
         return self._observations[viewer]
 
@@ -186,6 +216,7 @@ class Game:
         self._record, self._snapshot = candidate, snapshot
         self._pools = pools
         self._histories = tuple(history + (view,) for history, view in zip(self._histories, views))
+        self._packed = tuple(packed + pack_event(view) for packed, view in zip(self._packed, views))
         self._observations.clear()
         self._legality = None
 
@@ -194,9 +225,51 @@ class Game:
         game = self.__class__.__new__(self.__class__)
         game._native = self._native.fork()
         game._rules, game._record, game._snapshot = self._rules, self._record, self._snapshot
-        game._pools, game._histories = self._pools, self._histories
+        game._pools, game._histories, game._packed = self._pools, self._histories, self._packed
         game._occurrences = self._occurrences.copy()
         game._observations = self._observations.copy()
+        game._legality = self._legality
+        return game
+
+    def redeal(self, rng: Random):
+        """Resample everything the side to move cannot know, without replaying the game.
+
+        The result equals ``from_observation(self.observe(), rng)``. The public game is
+        shared with a native fork. Only the hidden identities change: pieces that are
+        still dark, and the mover's dark pieces whose captured identity only the opponent saw.
+        """
+        viewer, opponent = self.turn, 1 - self.turn
+        history = self._histories[viewer]
+        setup = _sample_setup(history, rng)
+        record = self._record
+        board = [setup.board[index] if piece is not None and piece.hidden else piece
+                 for index, piece in enumerate(record.board)]
+        truth, theirs = list(record.history), list(self._histories[opponent])
+        packed = bytearray(self._packed[opponent])
+        own = self._pools[viewer][viewer]
+        candidates = list(own.candidates)
+        for index, event in enumerate(history):
+            if event.captured_was_hidden and event.captured_identity is None:
+                piece = setup.board[event.destination]
+                truth[index] = replace(truth[index], captured_piece=piece)
+                theirs[index] = replace(theirs[index], captured_identity=piece.kind)
+                packed[index * EVENT_BYTES + 4] = KIND_CODES[piece.kind]
+                candidates[_KIND_INDEX[piece.kind]] -= 1
+        # The opponent saw every one of those captures, so nothing of the mover's pool is unknown to it.
+        their_view = PoolKnowledge(own.color, tuple(candidates), own.live_hidden_count, 0)
+
+        def per_viewer(mine, other):
+            return (mine, other) if viewer == 0 else (other, mine)
+
+        game = self.__class__.__new__(self.__class__)
+        game._native = self._native.fork()
+        game._rules, game._snapshot = self._rules, self._snapshot
+        game._record = RefereeRecord(setup, tuple(board), tuple(truth), record.visibility, record.no_capture_plies)
+        game._pools = per_viewer(self._pools[viewer], per_viewer(their_view, self._pools[opponent][opponent]))
+        game._histories = per_viewer(history, tuple(theirs))
+        game._packed = per_viewer(self._packed[viewer], bytes(packed))
+        game._occurrences = self._occurrences.copy()
+        game._observations = {key: view for key, view in self._observations.items() if key == viewer}
         game._legality = self._legality
         return game
 
