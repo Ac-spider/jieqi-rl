@@ -48,14 +48,20 @@ class Runtime:
             dist.all_reduce(tensor)
         return tensor
 
-    def gather_timings(self, sampling, optimization, iteration):
-        durations = [sampling, optimization, iteration]
+    def gather(self, values):
         if self.world_size == 1:
-            return [durations]
-        local = torch.tensor(durations, dtype=torch.float32, device=self.device)
+            return [values]
+        local = torch.tensor(values, dtype=torch.float32, device=self.device)
         gathered = [torch.empty_like(local) for _ in range(self.world_size)]
         dist.all_gather(gathered, local)
         return torch.stack(gathered).tolist()
+
+    def accelerator_memory(self):
+        backend = getattr(torch, self.device.type, None)
+        functions = ("reset_peak_memory_stats", "max_memory_allocated", "max_memory_reserved")
+        if self.device.type != "cpu" and all(callable(getattr(backend, name, None)) for name in functions):
+            return backend
+        return None
 
 
 def init_runtime(kind: str, bf16: bool) -> Runtime:
@@ -415,8 +421,11 @@ def train(args):
             save_training_state(last, model, optimizer, 0, [], args.seed, reward_settings)
         if runtime.world_size > 1:
             dist.barrier()
+        memory_backend = runtime.accelerator_memory()
         for iteration in range(first, args.iterations + 1):
             started = time.monotonic()
+            if memory_backend is not None:
+                memory_backend.reset_peak_memory_stats(runtime.device)
             torch.manual_seed(random.Random(f"torch/{args.seed}/{iteration}/{runtime.rank}").getrandbits(63))
             reward = RewardConfig(
                 reward_settings["draw_reward"],
@@ -442,20 +451,33 @@ def train(args):
                     atomic_save(dict(model_config=asdict(config), model=model.state_dict()), output / pool[-1].filename)
             if runtime.rank == 0:
                 save_training_state(last, model, optimizer, iteration, pool, args.seed, reward_settings)
-            durations = runtime.gather_timings(sampled - started, optimization_seconds, time.monotonic() - started)
+            local_measurements = [sampled - started, optimization_seconds, time.monotonic() - started]
+            if memory_backend is not None:
+                local_measurements += [memory_backend.max_memory_allocated(runtime.device) / 2**20,
+                                       memory_backend.max_memory_reserved(runtime.device) / 2**20]
+            measurements = runtime.gather(local_measurements)
             if runtime.rank == 0:
                 stats_by_name = dict(zip(STATS, stats, strict=True))
+                memory = {} if memory_backend is None else dict(
+                    accelerator_peak_allocated_mib_by_rank=[item[3] for item in measurements],
+                    accelerator_peak_reserved_mib_by_rank=[item[4] for item in measurements],
+                )
                 line = json.dumps(dict(
                     iteration=iteration, **summarize(stats_by_name, league),
                     shaping=reward.shaping, draw_margin=reward.draw_margin, draw_reward=reward.draw,
                     reward_settings=reward_settings,
+                    collection_settings=dict(
+                        ranks=runtime.world_size, games_per_rank=args.games_per_rank,
+                        inference_batch_per_rank=args.inference_batch, device=args.device, bf16=args.bf16,
+                    ),
                     optimizer_settings=dict(
                         lr=args.lr, batch_per_rank=args.batch, nominal_global_batch=args.batch * runtime.world_size,
                         epochs=args.epochs, clip=args.clip, target_kl=args.target_kl, grad_norm=args.grad_norm,
                         entropy=args.entropy, value_weight=args.value_weight, gae_lambda=args.gae_lambda,
                     ),
-                    **summarize_timings(durations, stats_by_name["plies"], stats_by_name["learner_decisions"]),
-                    **metrics,
+                    **summarize_timings([item[:3] for item in measurements], stats_by_name["plies"],
+                                        stats_by_name["learner_decisions"]),
+                    **memory, **metrics,
                 ))
                 with open(output / "metrics.jsonl", "a", encoding="utf-8") as log:
                     log.write(line + "\n")
