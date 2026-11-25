@@ -3,7 +3,7 @@
 from random import Random
 import unittest
 
-from jieqi_rl.game import Game, action_code, load_rules
+from jieqi_rl.game import Game, action_code, load_rules, pack_event
 from jieqi.setup import Color
 
 
@@ -99,10 +99,58 @@ class GameTest(unittest.TestCase):
                     self.assertEqual(actual.history, reference.history)
                     self.assertEqual(actual.pools, reference.pools)
                     self.assertEqual(actual.no_capture_plies, reference.no_capture_plies)
+                    self.assertEqual(actual.packed_history, b"".join(map(pack_event, actual.history)))
                 if game.outcome is not None:
                     self.assertFalse(game.observe().legal_actions)
                     break
                 game.step(rng.choice(game.observe().legal_actions))
+
+    def test_legal_actions_match_the_upstream_coordinate_interface(self):
+        rng = Random(12)
+        with Game(3) as game:
+            for _ in range(60):
+                if game.outcome is not None:
+                    break
+                snapshot = game._snapshot
+                upstream = tuple(map(action_code, game._rules.legal_moves(snapshot.board, snapshot.turn)))
+                self.assertEqual(game.observe().legal_actions, upstream)
+                game.step(rng.choice(upstream))
+
+    def test_redeal_equals_a_replayed_sample_of_the_same_observation(self):
+        rng = Random(77)
+        private_captures = 0
+        with Game(2024) as game:
+            for ply in range(400):
+                if game.outcome is not None:
+                    break
+                observation = game.observe()
+                if ply % 7 == 0:
+                    private_captures += sum(
+                        event.captured_was_hidden and event.captured_identity is None for event in observation.history
+                    )
+                    seed = rng.getrandbits(32)
+                    with Game.from_observation(observation, Random(seed)) as replayed, \
+                            game.redeal(Random(seed)) as redealt, replayed.redeal(Random(seed)) as chained:
+                        for fast in (redealt, chained):
+                            fast._record.assert_invariants()
+                            self.assertEqual(fast._record, replayed._record)
+                            self.assertEqual(fast._pools, replayed._pools)
+                            for viewer in (0, 1):
+                                self.assertEqual(fast.observe(viewer), replayed.observe(viewer))
+                                self.assertEqual(
+                                    fast.observe(viewer).packed_history, replayed.observe(viewer).packed_history,
+                                )
+                            action = rng.choice(observation.legal_actions)
+                            with fast.fork() as moved, replayed.fork() as reference:
+                                moved.step(action)
+                                reference.step(action)
+                                self.assertEqual(moved.outcome, reference.outcome)
+                                for viewer in (0, 1):
+                                    self.assertEqual(moved.observe(viewer), reference.observe(viewer))
+                        self.assertEqual(game.observe(), observation)
+                game.step(rng.choice(observation.legal_actions))
+        # The interesting case is covered: the mover lost dark pieces it could not identify.
+        self.assertGreater(private_captures, 0)
 
 
 if __name__ == "__main__":

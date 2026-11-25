@@ -3,13 +3,17 @@
 import random
 from dataclasses import dataclass
 
+# Results fade by this factor every iteration, so priorities follow the learner's
+# current strength rather than games it played many updates ago.
+RESULT_DECAY = 0.9
+
 
 @dataclass
 class Snapshot:
     iteration: int
-    wins: int = 0
-    draws: int = 0
-    losses: int = 0
+    wins: float = 0.0
+    draws: float = 0.0
+    losses: float = 0.0
 
     @property
     def filename(self) -> str:
@@ -20,6 +24,12 @@ class Snapshot:
         # Bayesian smoothing before upweighting opponents the learner struggles against.
         score = (self.wins + 0.5 * self.draws + 2) / (self.wins + self.draws + self.losses + 4)
         return max(0.05, 1.0 - score)
+
+    def record(self, wins: float, draws: float, losses: float) -> None:
+        """Fold in the learner's results from one more iteration against this snapshot."""
+        self.wins = self.wins * RESULT_DECAY + wins
+        self.draws = self.draws * RESULT_DECAY + draws
+        self.losses = self.losses * RESULT_DECAY + losses
 
 
 def choose_snapshots(pool: list[Snapshot], rng: random.Random, prioritized: bool) -> tuple[Snapshot, Snapshot]:

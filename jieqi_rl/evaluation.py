@@ -7,6 +7,7 @@ from collections import Counter
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field
 import json
+import math
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import random
@@ -216,8 +217,10 @@ class Competitor:
         self.kind, separator, value = spec.partition(":")
         if self.kind == "random" and not separator:
             return
-        if not value or self.kind not in {"uci", "direct", "search"}:
-            raise ValueError(f"invalid player {spec!r}; use random, uci:CONFIG, direct:CHECKPOINT or search:CHECKPOINT")
+        if not value or self.kind not in {"uci", "direct", "sample", "search"}:
+            raise ValueError(
+                f"invalid player {spec!r}; use random, uci:CONFIG, direct:CHECKPOINT, sample:CHECKPOINT or search:CHECKPOINT"
+            )
         if self.kind == "uci":
             self.engine = EngineConfig.load(Path(value))
             return
@@ -225,6 +228,7 @@ class Competitor:
         import torch
         if settings.device.split(":", 1)[0] == "npu":
             import torch_npu  # noqa: F401
+        from .game import Game
         from .model import ModelConfig, PolicyValueNet, evaluate_model
 
         checkpoint = torch.load(value, map_location="cpu", weights_only=True)
@@ -233,6 +237,9 @@ class Competitor:
         net.load_state_dict(checkpoint["model"])
         net.to(device).eval()
         self.predict = lambda observations: evaluate_model(net, observations, device)
+        # Pay one-time device and kernel start-up here, not on the clock of the first move.
+        with Game(0) as game:
+            self.predict([game.observe()])
 
     @contextmanager
     def player(self, seed: int):
@@ -248,6 +255,14 @@ class Competitor:
                 engine.close()
         elif self.kind == "direct":
             yield lambda obs: int(self.predict([obs])[0][0].argmax())
+        elif self.kind == "sample":
+            # The stochastic policy exactly as PPO trains it, rather than its most likely move.
+            def sample(obs):
+                logits = self.predict([obs])[0][0][list(obs.legal_actions)].astype(float)
+                weights = [math.exp(logit) for logit in logits - logits.max()]
+                return rng.choices(obs.legal_actions, weights=weights)[0]
+
+            yield sample
         else:
             from .search import Search
 
@@ -387,7 +402,9 @@ def evaluate(a: Competitor, b: Competitor, settings: Settings) -> dict:
 
 
 def add_eval_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--a", required=True, help="random, direct:CHECKPOINT, search:CHECKPOINT, or uci:CONFIG")
+    parser.add_argument(
+        "--a", required=True, help="random, direct:CHECKPOINT, sample:CHECKPOINT, search:CHECKPOINT, or uci:CONFIG",
+    )
     parser.add_argument("--b", required=True, help="competitor using the same format as --a")
     parser.add_argument("--out", type=Path, help="write complete paired game records and summary as JSON")
     parser.add_argument("--pairs", type=int, default=Settings.pairs)

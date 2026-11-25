@@ -107,8 +107,12 @@ class Search:
         with ExitStack() as stack:
             rollouts: list[_Rollout] = []
             for root, (observation, actions) in enumerate(zip(observations, totals, strict=True)):
-                for _ in range(self.worlds):
-                    with Game.from_observation(observation, self.rng) as sampled:
+                with ExitStack() as worlds:
+                    # Replay the public game once, then only redeal what the mover cannot know.
+                    sampled = worlds.enter_context(Game.from_observation(observation, self.rng))
+                    for world in range(self.worlds):
+                        if world:
+                            sampled = worlds.enter_context(sampled.redeal(self.rng))
                         for action in actions:
                             game = stack.enter_context(sampled.fork())
                             game.step(action)

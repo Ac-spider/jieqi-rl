@@ -4,23 +4,44 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, fields
-from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-if TYPE_CHECKING:
-    from .game import Observation
+from .game import EVENT_BYTES, KIND_CODES as PIECE_IDS, Observation, dark_role, pack_event
 
 SQUARES = 90
 ACTIONS = SQUARES * SQUARES
 HISTORY_LENGTH = 64
-PIECE_IDS = {kind: index for index, kind in enumerate("RNBACPK", start=1)}
 GLOBAL_FEATURES = 20
 # Change the ranks only, keeping the file naming consistent in both colors.
 FLIPPED_SQUARES = tuple((9 - square // 9) * 9 + square % 9 for square in range(SQUARES))
+
+
+def _board_codes() -> np.ndarray:
+    """Embedding IDs indexed by side to move, then by mover-relative square and ASCII piece code."""
+    table = np.zeros((2, SQUARES, 128), dtype=np.uint8)
+    for turn, order in enumerate((range(SQUARES), FLIPPED_SQUARES)):
+        for position, square in enumerate(order):
+            for piece in "RNBACPKrnbacpk":
+                opposing = piece.islower() != bool(turn)
+                table[turn, position, ord(piece)] = 7 * opposing + PIECE_IDS[piece.upper()]
+            try:
+                role = PIECE_IDS[dark_role(square)]
+            except ValueError:
+                continue  # Dark pieces only ever stand on their own starting squares.
+            for piece in "Xx":
+                opposing = piece.islower() != bool(turn)
+                table[turn, position, ord(piece)] = 15 + 6 * opposing + role - 1
+    return table.reshape(2, -1)
+
+
+_BOARD_CODES = _board_codes()
+_BOARD_OFFSETS = np.arange(SQUARES) * 128
+_ORDERS = (np.arange(SQUARES), np.array(FLIPPED_SQUARES))
+_FLIP = np.array(FLIPPED_SQUARES, dtype=np.uint8)
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,21 +87,21 @@ class ModelInput:
         return ModelInput(*(getattr(self, field.name).index_select(0, indices) for field in fields(self)))
 
 
-def _encode_board(observation: Observation, order: tuple[int, ...]) -> list[int]:
-    from .game import dark_role
+@dataclass(frozen=True, slots=True)
+class EncodedObservation:
+    """One position in compact mover-relative arrays, encoded once and reused by every PPO epoch."""
 
-    codes = []
-    for square in order:
-        piece = observation.board[square]
-        if piece == ".":
-            codes.append(0)
-            continue
-        opposing = piece.islower() != bool(observation.turn)
-        if piece.upper() == "X":
-            codes.append(15 + 6 * opposing + PIECE_IDS[dark_role(square)] - 1)
-        else:
-            codes.append(7 * opposing + PIECE_IDS[piece.upper()])
-    return codes
+    board: np.ndarray  # (90,) uint8 embedding IDs
+    global_features: np.ndarray  # (GLOBAL_FEATURES,) float32
+    history: np.ndarray  # (events <= HISTORY_LENGTH, EVENT_BYTES) uint8, oldest first
+    black_to_move: bool
+    legal_actions: np.ndarray  # (moves,) int16 absolute action IDs
+
+
+def _encode_board(observation: Observation) -> np.ndarray:
+    turn = observation.turn
+    pieces = np.frombuffer(observation.board.encode("ascii"), dtype=np.uint8)
+    return _BOARD_CODES[turn].take(_BOARD_OFFSETS + pieces.take(_ORDERS[turn]))
 
 
 def _global_features(observation: Observation) -> list[float]:
@@ -98,49 +119,60 @@ def _global_features(observation: Observation) -> list[float]:
     return features
 
 
-def _encode_history(observation: Observation, order: tuple[int, ...]) -> tuple[list[list[int]], list[bool]]:
-    events = []
-    for move in observation.history[-HISTORY_LENGTH:]:
-        identity = PIECE_IDS.get(move.captured_identity, 0)
-        if move.captured and not identity:
-            identity = 8  # Captured, identity unavailable to this viewer.
-        events.append([
-            order[move.origin], order[move.destination],
-            int((move.actor == "black") != bool(observation.turn)),
-            PIECE_IDS.get(move.revealed_mover, 0),
-            identity, int(move.captured_was_hidden),
-        ])
-    padding = HISTORY_LENGTH - len(events)
-    return [[0] * 6 for _ in range(padding)] + events, [False] * padding + [True] * len(events)
+def _encode_history(observation: Observation) -> np.ndarray:
+    packed = getattr(observation, "packed_history", None)
+    if packed is None:  # An observation built by hand rather than by Game.
+        packed = b"".join(map(pack_event, observation.history[-HISTORY_LENGTH:]))
+    recent = packed[-HISTORY_LENGTH * EVENT_BYTES:]
+    events = np.frombuffer(recent, dtype=np.uint8).reshape(-1, EVENT_BYTES)
+    if observation.turn:
+        events = events.copy()
+        events[:, 0] = _FLIP[events[:, 0]]
+        events[:, 1] = _FLIP[events[:, 1]]
+        events[:, 2] ^= 1  # The actor flag becomes "opponent of the side to move".
+    return events
+
+
+def encode_observation(observation: Observation) -> EncodedObservation:
+    """Encode only the player-facing observation; retain absolute action IDs."""
+    if observation.viewer is not None and observation.viewer != observation.turn:
+        raise ValueError("The model requires the side-to-move observation")
+    if not observation.legal_actions:
+        raise ValueError("Model evaluation requires a nonterminal position with legal moves")
+    return EncodedObservation(
+        _encode_board(observation),
+        np.array(_global_features(observation), dtype=np.float32),
+        _encode_history(observation),
+        bool(observation.turn),
+        np.array(observation.legal_actions, dtype=np.int16),
+    )
+
+
+def collate(rows: Sequence[EncodedObservation], device: torch.device | str = "cpu") -> ModelInput:
+    """Pad encoded positions into one batch. History is right-aligned; legal moves pad with ACTIONS."""
+    if not rows:
+        raise ValueError("At least one observation is required")
+    history = np.zeros((len(rows), HISTORY_LENGTH, EVENT_BYTES), dtype=np.int64)
+    valid = np.zeros((len(rows), HISTORY_LENGTH), dtype=np.bool_)
+    legal = np.full((len(rows), max(len(row.legal_actions) for row in rows)), ACTIONS, dtype=np.int64)
+    for index, row in enumerate(rows):
+        events = len(row.history)
+        if events:
+            history[index, -events:] = row.history
+            valid[index, -events:] = True
+        legal[index, :len(row.legal_actions)] = row.legal_actions
+    return ModelInput(
+        torch.from_numpy(np.stack([row.board for row in rows]).astype(np.int64)),
+        torch.from_numpy(np.stack([row.global_features for row in rows])),
+        torch.from_numpy(history),
+        torch.from_numpy(valid),
+        torch.tensor([row.black_to_move for row in rows], dtype=torch.bool),
+        torch.from_numpy(legal),
+    ).to(device)
 
 
 def encode_batch(observations: Sequence[Observation], device: torch.device | str = "cpu") -> ModelInput:
-    """Encode only the player-facing observation; retain absolute action IDs."""
-    if not observations:
-        raise ValueError("At least one observation is required")
-    if any(observation.viewer is not None and observation.viewer != observation.turn for observation in observations):
-        raise ValueError("The model requires the side-to-move observation")
-    if any(not observation.legal_actions for observation in observations):
-        raise ValueError("Model evaluation requires a nonterminal position with legal moves")
-    max_actions = max(len(observation.legal_actions) for observation in observations)
-    boards, globals_, histories, valid, actions = [], [], [], [], []
-    for observation in observations:
-        order = FLIPPED_SQUARES if observation.turn else tuple(range(SQUARES))
-        boards.append(_encode_board(observation, order))
-        globals_.append(_global_features(observation))
-        history, history_valid = _encode_history(observation, order)
-        histories.append(history)
-        valid.append(history_valid)
-        legal = list(observation.legal_actions)
-        actions.append(legal + [ACTIONS] * (max_actions - len(legal)))
-    return ModelInput(
-        torch.tensor(boards, dtype=torch.long),
-        torch.tensor(globals_, dtype=torch.float32),
-        torch.tensor(histories, dtype=torch.long),
-        torch.tensor(valid, dtype=torch.bool),
-        torch.tensor([bool(observation.turn) for observation in observations], dtype=torch.bool),
-        torch.tensor(actions, dtype=torch.long),
-    ).to(device)
+    return collate([encode_observation(observation) for observation in observations], device)
 
 
 class EncoderBlock(nn.Module):
@@ -249,10 +281,11 @@ class PolicyValueNet(nn.Module):
         return logits, self.value(tokens[:, SQUARES]).float()
 
 
-def expected_outcome(wdl_logits: Tensor) -> Tensor:
-    """Expected +1/0/-1 game result in the acting player's perspective."""
+def expected_outcome(wdl_logits: Tensor, draw: float = 0.0) -> Tensor:
+    """Expected result for the acting player: +1 for a win, ``draw`` for a draw, -1 for a loss."""
     probabilities = wdl_logits.float().softmax(dim=-1)
-    return probabilities[..., 0] - probabilities[..., 2]
+    value = probabilities[..., 0] - probabilities[..., 2]
+    return value + draw * probabilities[..., 1] if draw else value
 
 
 @torch.inference_mode()

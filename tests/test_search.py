@@ -40,6 +40,10 @@ def fake_game(monkeypatch):
         def from_observation(cls, observation, rng):
             return cls(observation, rng.randrange(2**32))
 
+        def redeal(self, rng):
+            assert not self.history
+            return type(self)(self.root, rng.randrange(2**32))
+
         def fork(self):
             assert not self.history
             return type(self)(self.root, self.world)
@@ -90,9 +94,9 @@ def test_search_shares_worlds_and_batches_only_player_observations(fake_game):
 
     for root in roots:
         moves = [move for move in fake_game.root_moves if move[0] == root.root]
-        assert [world for _, world, action in moves if action == 7] == [
-            world for _, world, action in moves if action == 9
-        ]
+        worlds = [world for _, world, action in moves if action == 7]
+        assert worlds == [world for _, world, action in moves if action == 9]
+        assert len(set(worlds)) == 3  # One replayed deal, then two redeals of it.
         assert {action for _, _, action in moves} == {7, 9}
     assert all(action == 11 for _, _, action in fake_game.continuation_moves)
     assert len(fake_game.continuation_moves) == 12

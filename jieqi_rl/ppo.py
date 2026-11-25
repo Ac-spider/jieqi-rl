@@ -1,4 +1,4 @@
-"""Terminal-reward targets and the masked PPO objective."""
+"""Advantage estimation for one player's decisions and the masked PPO objective."""
 
 from dataclasses import dataclass
 from typing import Sequence
@@ -6,43 +6,54 @@ from typing import Sequence
 import torch
 import torch.nn.functional as F
 
-from .game import Observation
+from .model import EncodedObservation
+from .reward import RewardConfig, Target
 
 
-@dataclass
+@dataclass(slots=True)
 class Decision:
-    observation: Observation
+    encoded: EncodedObservation
     action: int
     log_prob: float
-    value: float
+    value: float  # Expected utility of the game under the network that acted.
+    potential: float = 0.0  # Material potential of the observation that was acted on.
 
 
-@dataclass
+@dataclass(slots=True)
 class Sample:
     decision: Decision
     advantage: float
-    result: int
+    target: Target  # Win, draw and loss shares the value head learns for this game.
 
 
-def terminal_samples(decisions: Sequence[Decision], result: int, gae_lambda: float) -> list[Sample]:
-    """One player's moves in chronological order. Gamma is one; result is in that player's view."""
-    next_value = float(result)
+def episode_samples(
+    decisions: Sequence[Decision], target: Target, gae_lambda: float, reward: RewardConfig = RewardConfig(),
+) -> list[Sample]:
+    """GAE over one player's moves in chronological order, with a discount of one.
+
+    ``target`` is that player's value target for the finished game. The advantage
+    bootstraps from the value plus the shaping potential. A finished game has no
+    potential left, so its baseline is the plain utility of the target.
+    """
+    next_baseline = reward.utility(target)
     advantage = 0.0
     samples = []
     for decision in reversed(decisions):
-        advantage = next_value - decision.value + gae_lambda * advantage
-        samples.append(Sample(decision, advantage, result))
-        next_value = decision.value
+        baseline = decision.value + reward.shaping * decision.potential
+        advantage = next_baseline - baseline + gae_lambda * advantage
+        samples.append(Sample(decision, advantage, target))
+        next_baseline = baseline
     samples.reverse()
     return samples
 
 
-def ppo_terms(logits, wdl, actions, old_log_probs, advantages, results, clip):
-    """Per-example losses, so distributed padding can be assigned zero weight."""
+def ppo_terms(logits, wdl, actions, old_log_probs, advantages, targets, clip):
+    """Per-example losses and diagnostics, so distributed padding can be assigned zero weight."""
     distribution = torch.distributions.Categorical(logits=logits, validate_args=False)
     log_ratio = distribution.log_prob(actions) - old_log_probs
     ratio = log_ratio.exp()
     policy = -torch.minimum(ratio * advantages, ratio.clamp(1 - clip, 1 + clip) * advantages)
-    value = F.cross_entropy(wdl, 1 - results, reduction="none")
+    value = F.cross_entropy(wdl, targets, reduction="none")
     approximate_kl = (ratio - 1) - log_ratio
-    return policy, value, distribution.entropy(), approximate_kl
+    clipped = ((ratio - 1).abs() > clip).to(ratio.dtype)
+    return policy, value, distribution.entropy(), approximate_kl, clipped

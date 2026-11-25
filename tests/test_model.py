@@ -1,19 +1,24 @@
 """Model tests for viewpoint, masking, history, and inference contracts."""
 
 from dataclasses import replace
+from random import Random
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 
+from jieqi_rl.game import Game, dark_role
 from jieqi_rl.model import (
     ACTIONS,
     FLIPPED_SQUARES,
     HISTORY_LENGTH,
+    PIECE_IDS,
     ModelConfig,
     PolicyValueNet,
+    collate,
     encode_batch,
+    encode_observation,
     evaluate_model,
     expected_outcome,
 )
@@ -42,10 +47,59 @@ def position(turn=0, history=()):
 
 
 def test_model_rejects_other_players_observation_even_if_actions_are_legal():
-    from jieqi_rl.game import Game
-
     with Game(42) as game, pytest.raises(ValueError, match="side-to-move"):
         encode_batch([game.observe(viewer=1)])
+
+
+def reference_encoding(observation):
+    """The encoder written out square by square and move by move, as an independent oracle."""
+    order = FLIPPED_SQUARES if observation.turn else tuple(range(90))
+    board = []
+    for square in order:
+        piece = observation.board[square]
+        opposing = piece.islower() != bool(observation.turn)
+        if piece == ".":
+            board.append(0)
+        elif piece.upper() == "X":
+            board.append(15 + 6 * opposing + PIECE_IDS[dark_role(square)] - 1)
+        else:
+            board.append(7 * opposing + PIECE_IDS[piece.upper()])
+    events = []
+    for move in observation.history[-HISTORY_LENGTH:]:
+        identity = PIECE_IDS.get(move.captured_identity, 0)
+        if move.captured and not identity:
+            identity = 8
+        events.append([
+            order[move.origin], order[move.destination], int((move.actor == "black") != bool(observation.turn)),
+            PIECE_IDS.get(move.revealed_mover, 0), identity, int(move.captured_was_hidden),
+        ])
+    padding = HISTORY_LENGTH - len(events)
+    return board, [[0] * 6] * padding + events, [False] * padding + [True] * len(events)
+
+
+def test_encoder_matches_reference_on_real_games_and_survives_recollation():
+    rng = Random(5)
+    observations = []
+    with Game(9) as game:
+        while game.outcome is None and len(game.observe(0).history) < 150:
+            observations.append(game.observe())
+            game.step(rng.choice(observations[-1].legal_actions))
+    assert any(event.captured_identity is None and event.captured for o in observations for event in o.history)
+    batch = encode_batch(observations)
+    for index, observation in enumerate(observations):
+        board, history, valid = reference_encoding(observation)
+        assert batch.board[index].tolist() == board
+        assert batch.history[index].tolist() == history
+        assert batch.history_valid[index].tolist() == valid
+        assert batch.black_to_move[index].item() == bool(observation.turn)
+        legal = batch.legal_actions[index]
+        assert legal[legal < ACTIONS].tolist() == list(observation.legal_actions)
+    # Rows encoded once can be regrouped freely, which is what PPO epochs do.
+    rows = [encode_observation(observation) for observation in observations]
+    picked = [140, 3, 77]
+    regrouped = collate([rows[index] for index in picked])
+    for name in ("board", "global_features", "history", "history_valid", "black_to_move"):
+        torch.testing.assert_close(getattr(regrouped, name), getattr(batch, name)[picked])
 
 
 def test_full_model_parameter_budget():
@@ -122,6 +176,11 @@ def test_legal_padding_and_eval_value_conversion():
     np.testing.assert_allclose(logits, expected_logits.numpy())
     np.testing.assert_allclose(values, expected_outcome(wdl).numpy())
 
+
+def test_draw_utility_weights_the_draw_probability():
+    wdl = torch.tensor([[0.2, 0.5, 0.3]]).log()
+    assert expected_outcome(wdl).item() == pytest.approx(-0.1)
+    assert expected_outcome(wdl, draw=-0.4).item() == pytest.approx(-0.3)
 
 
 def test_training_and_collection_modes_output_match():
