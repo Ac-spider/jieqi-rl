@@ -5,8 +5,10 @@ from __future__ import annotations
 import math
 import random
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
+from itertools import repeat
+from typing import Protocol
 
 import numpy as np
 from numpy.typing import NDArray
@@ -17,6 +19,24 @@ Evaluator = Callable[
     [list[Observation]], tuple[NDArray[np.floating], NDArray[np.floating]]
 ]
 CandidateScores = list[tuple[tuple[int, float], ...]]
+
+
+class CompactEvaluator(Protocol):
+    """Return logits in each view's legal-action order, with optional tail padding."""
+
+    def __call__(
+        self, observations: list[Observation], *, policy: bool
+    ) -> tuple[NDArray[np.floating] | None, NDArray[np.floating]]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _ViewKey:
+    observation: Observation
+
+    def __hash__(self) -> int:
+        # Equality still checks the complete observation and its full history.
+        view = self.observation
+        return hash((view.board, view.turn, view.viewer, view.pools, len(view.history), view.history[-1:]))
 
 
 @dataclass(frozen=True)
@@ -37,8 +57,9 @@ class Search:
 
     def __init__(
         self,
-        evaluator: Evaluator,
+        evaluator: Evaluator | None = None,
         *,
+        compact_evaluator: CompactEvaluator | None = None,
         candidates: int = 8,
         worlds: int = 16,
         depth: int = 1,
@@ -48,7 +69,10 @@ class Search:
     ) -> None:
         if min(candidates, worlds, batch_size) < 1 or depth < 0:
             raise ValueError("candidates, worlds, and batch_size must be positive and depth nonnegative")
+        if (evaluator is None) == (compact_evaluator is None):
+            raise ValueError("provide exactly one dense or compact evaluator")
         self.evaluator = evaluator
+        self.compact_evaluator = compact_evaluator
         self.candidates = candidates
         self.worlds = worlds
         self.depth = depth
@@ -57,40 +81,59 @@ class Search:
         self.deterministic = deterministic
 
     def _predictions(
-        self, observations: Sequence[Observation]
-    ) -> Iterator[tuple[Observation, list[int], NDArray[np.floating], float]]:
+        self, observations: Sequence[Observation], *, policy: bool
+    ) -> Iterator[tuple[Observation, list[int], NDArray[np.floating] | None, float]]:
         """Evaluate each exact player view once, retaining only one batch of outputs."""
-        groups: dict[Observation, list[int]] = {}
+        groups: dict[_ViewKey, list[int]] = {}
         for index, observation in enumerate(observations):
-            groups.setdefault(observation, []).append(index)
+            groups.setdefault(_ViewKey(observation), []).append(index)
         unique = list(groups.items())
         for start in range(0, len(unique), self.batch_size):
             chunk = unique[start : start + self.batch_size]
-            batch = [observation for observation, _ in chunk]
-            logits, values = self.evaluator(batch)
-            if logits.shape != (len(batch), 8100) or values.shape != (len(batch),):
-                raise ValueError("expected evaluator outputs of shape (batch, 8100) and (batch,)")
-            for (observation, indices), row, value in zip(chunk, logits, values, strict=True):
+            batch = [key.observation for key, _ in chunk]
+            if self.compact_evaluator is None:
+                assert self.evaluator is not None
+                logits, values = self.evaluator(batch)
+                if logits.shape != (len(batch), 8100):
+                    raise ValueError("expected dense evaluator logits of shape (batch, 8100)")
+            else:
+                logits, values = self.compact_evaluator(batch, policy=policy)
+                if policy and (
+                    logits is None or logits.ndim != 2 or logits.shape[0] != len(batch)
+                    or logits.shape[1] < max(len(view.legal_actions) for view in batch)
+                ):
+                    raise ValueError("expected compact evaluator logits for every legal action")
+            if values.shape != (len(batch),):
+                raise ValueError("expected evaluator values of shape (batch,)")
+            for index, ((key, indices), value) in enumerate(zip(chunk, values, strict=True)):
+                observation = key.observation
+                row = None
+                if policy:
+                    assert logits is not None
+                    if self.compact_evaluator is None:
+                        row = logits[index, list(observation.legal_actions)]
+                    else:
+                        row = logits[index, :len(observation.legal_actions)]
                 yield observation, indices, row, float(value)
 
     @staticmethod
     def _candidate_actions(
         observation: Observation, logits: NDArray[np.floating], limit: int
     ) -> list[int]:
-        return sorted(
-            observation.legal_actions, key=lambda action: (-float(logits[action]), action)
-        )[:limit]
+        ranked = sorted(zip(logits, observation.legal_actions, strict=True),
+                        key=lambda item: (-float(item[0]), item[1]))
+        return [action for _, action in ranked[:limit]]
 
-    def _play_continuation(
-        self, observation: Observation, logits: NDArray[np.floating]
-    ) -> int:
-        if self.deterministic:
-            return min(observation.legal_actions, key=lambda action: (-float(logits[action]), action))
+    def _continuations(
+        self, observation: Observation, logits: NDArray[np.floating], count: int
+    ) -> Iterator[int] | list[int]:
         actions = observation.legal_actions
-        legal_logits = [float(logits[action]) for action in actions]
-        maximum = max(legal_logits)
-        weights = [math.exp(logit - maximum) for logit in legal_logits]
-        return self.rng.choices(actions, weights=weights, k=1)[0]
+        if self.deterministic:
+            _, best = min(zip(logits, actions, strict=True), key=lambda item: (-float(item[0]), item[1]))
+            return repeat(best, count)
+        maximum = float(logits.max())
+        weights = [math.exp(float(logit) - maximum) for logit in logits]
+        return self.rng.choices(actions, weights=weights, k=count)
 
     def evaluate(self, observations: Sequence[Observation]) -> CandidateScores:
         """Return each root's candidates in prior-policy order and its mean scores."""
@@ -99,7 +142,8 @@ class Search:
         if any(not observation.legal_actions for observation in observations):
             raise ValueError("search requires a nonterminal root observation")
         totals: list[dict[int, float]] = [{} for _ in observations]
-        for observation, roots, logits, _ in self._predictions(observations):
+        for observation, roots, logits, _ in self._predictions(observations, policy=True):
+            assert logits is not None
             actions = self._candidate_actions(observation, logits, self.candidates)
             for root in roots:
                 totals[root] = dict.fromkeys(actions, 0.0)
@@ -107,25 +151,25 @@ class Search:
         with ExitStack() as stack:
             rollouts: list[_Rollout] = []
             for root, (observation, actions) in enumerate(zip(observations, totals, strict=True)):
-                with ExitStack() as worlds:
-                    # Replay the public game once, then only redeal what the mover cannot know.
-                    sampled = worlds.enter_context(Game.from_observation(observation, self.rng))
+                # Replay once and close each temporary deal as soon as its branches exist.
+                with Game.from_observation(observation, self.rng) as base:
                     for world in range(self.worlds):
-                        if world:
-                            sampled = worlds.enter_context(sampled.redeal(self.rng))
-                        for action in actions:
-                            game = stack.enter_context(sampled.fork())
-                            game.step(action)
-                            rollouts.append(_Rollout(root, action, game))
+                        with (base.redeal(self.rng) if world else nullcontext(base)) as sampled:
+                            for action in actions:
+                                game = stack.enter_context(sampled.fork())
+                                game.step(action)
+                                rollouts.append(_Rollout(root, action, game))
 
             for _ in range(self.depth):
                 pending = [rollout for rollout in rollouts if rollout.game.outcome is None]
                 if not pending:
                     break
                 current = [rollout.game.observe() for rollout in pending]
-                for observation, indices, logits, _ in self._predictions(current):
-                    for index in indices:
-                        pending[index].game.step(self._play_continuation(observation, logits))
+                for observation, indices, logits, _ in self._predictions(current, policy=True):
+                    assert logits is not None
+                    actions = self._continuations(observation, logits, len(indices))
+                    for index, action in zip(indices, actions, strict=True):
+                        pending[index].game.step(action)
 
             pending = []
             for rollout in rollouts:
@@ -137,7 +181,7 @@ class Search:
                     totals[rollout.root][rollout.action] += outcome if root_turn == 0 else -outcome
 
             leaves = [rollout.game.observe() for rollout in pending]
-            for leaf, indices, _, value in self._predictions(leaves):
+            for leaf, indices, _, value in self._predictions(leaves, policy=False):
                 for index in indices:
                     rollout = pending[index]
                     root_turn = observations[rollout.root].turn

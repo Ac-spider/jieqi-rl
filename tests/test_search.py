@@ -15,6 +15,8 @@ class _View:
     turn: int
     history: tuple[int, ...] = ()
     viewer: int | None = None
+    board: str = "." * 90
+    pools: tuple = ()
 
     @property
     def legal_actions(self):
@@ -143,11 +145,58 @@ def test_seeded_search_repeats_samples_and_tie_breaks_by_root_prior(fake_game):
     assert fake_game.continuation_moves == first_continuations
 
 
+def test_compact_search_matches_dense_and_requests_only_values_at_leaves(fake_game):
+    dense_calls, compact_calls = [], []
+    roots = [_View(0, 0), _View(1, 1)]
+    expected = Search(
+        _evaluator(dense_calls), candidates=2, worlds=3, depth=1,
+        batch_size=3, rng=Random(23), deterministic=False,
+    ).evaluate(roots)
+    root_moves, continuation_moves = list(fake_game.root_moves), list(fake_game.continuation_moves)
+    fake_game.root_moves.clear()
+    fake_game.continuation_moves.clear()
+
+    def packed(observations, *, policy):
+        compact_calls.append((tuple(observations), policy))
+        values = np.full(len(observations), 0.25, dtype=np.float32)
+        if not policy:
+            return None, values
+        dense, _ = _evaluator([])(observations)
+        # These junk values in the tail must never become candidate actions.
+        width = 1 + max(len(view.legal_actions) for view in observations)
+        logits = np.full((len(observations), width), 100, dtype=np.float32)
+        for index, view in enumerate(observations):
+            logits[index, :len(view.legal_actions)] = dense[index, list(view.legal_actions)]
+        return logits, values
+
+    result = Search(
+        compact_evaluator=packed, candidates=2, worlds=3, depth=1,
+        batch_size=3, rng=Random(23), deterministic=False,
+    ).evaluate(roots)
+
+    assert result == expected
+    assert fake_game.root_moves == root_moves
+    assert fake_game.continuation_moves == continuation_moves
+    assert [views for views, _ in compact_calls] == dense_calls
+    assert [policy for _, policy in compact_calls] == [True, True, True, False, False]
+    assert fake_game.open_handles == 0
+
+
 def test_search_rejects_nonmoving_players_view_before_inference(fake_game):
     calls = []
     with pytest.raises(ValueError, match="side-to-move"):
         Search(_evaluator(calls)).select([_View(0, turn=1, viewer=0)])
     assert calls == []
+
+
+def test_search_dedup_distinguishes_earlier_history_with_same_board_and_last_move(fake_game):
+    first = _View(0, 0, history=(10, 11))
+    second = _View(0, 0, history=(12, 11))
+    calls = []
+
+    Search(_evaluator(calls), candidates=1, worlds=1, depth=0).select([first, second, first])
+
+    assert calls[0] == (first, second)
 
 
 def test_native_search_cannot_distinguish_opponents_private_capture():

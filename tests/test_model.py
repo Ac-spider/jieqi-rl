@@ -178,6 +178,34 @@ def test_legal_padding_and_eval_value_conversion():
     np.testing.assert_allclose(values, expected_outcome(wdl).numpy())
 
 
+@pytest.mark.parametrize("mixed_precision", [False, True])
+def test_packed_policy_matches_dense_probabilities_and_gradients(mixed_precision):
+    red, black = position(), position(turn=1)
+    red.legal_actions = (1729, *reversed(red.legal_actions))
+    batch = encode_batch([red, black])
+    net = PolicyValueNet(ModelConfig.small())
+    padding = batch.legal_actions == ACTIONS
+    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=mixed_precision):
+        dense, dense_shaped, dense_outcome = net(batch, include_outcome=True)
+        packed, packed_shaped, packed_outcome = net(batch, packed_policy=True, include_outcome=True)
+    assert packed.shape == batch.legal_actions.shape == (2, 3)
+    assert packed.dtype == torch.float32
+    assert torch.isneginf(packed[padding]).all()
+    safe_actions = batch.legal_actions.masked_fill(padding, 0)
+    for scores, compact in ((dense, packed), (dense.log_softmax(-1), packed.log_softmax(-1))):
+        expected = scores.gather(1, safe_actions).masked_fill(padding, -torch.inf)
+        torch.testing.assert_close(compact, expected)
+    torch.testing.assert_close(packed_shaped, dense_shaped)
+    torch.testing.assert_close(packed_outcome, dense_outcome)
+
+    parameters = (net.origins.weight, net.destinations.weight, net.piece_embedding.weight)
+    dense_loss = -dense.log_softmax(-1).gather(1, batch.legal_actions[:, :1]).mean()
+    packed_loss = -packed.log_softmax(-1)[:, 0].mean()
+    for actual, expected in zip(torch.autograd.grad(packed_loss, parameters),
+                                torch.autograd.grad(dense_loss, parameters), strict=True):
+        torch.testing.assert_close(actual, expected)
+
+
 def test_draw_utility_weights_the_draw_probability():
     wdl = torch.tensor([[0.2, 0.5, 0.3]]).log()
     assert expected_outcome(wdl).item() == pytest.approx(-0.1)
@@ -208,6 +236,21 @@ def test_rules_outcome_does_not_change_the_existing_policy_and_value_api():
     torch.testing.assert_close(outcome, torch.zeros_like(outcome))
     assert evaluate_model(net, [observation], "cpu")[1][0] > 0
     assert evaluate_model(net, [observation], "cpu", true_outcome=True)[1][0] == pytest.approx(0)
+
+
+def test_value_only_uses_selected_head_without_scoring_moves(monkeypatch):
+    net = PolicyValueNet(ModelConfig.small()).eval()
+    batch = encode_batch([position(), position(turn=1)])
+    with torch.inference_mode():
+        _, shaped, outcome = net(batch, include_outcome=True)
+
+        def unexpected_policy_call(*args):
+            raise AssertionError("value-only path computed policy logits")
+
+        monkeypatch.setattr(net, "_packed_policy", unexpected_policy_call)
+        monkeypatch.setattr(net, "_policy", unexpected_policy_call)
+        torch.testing.assert_close(net(batch, value_only=True), shaped)
+        torch.testing.assert_close(net(batch, value_only=True, include_outcome=True), outcome)
 
 
 def test_policy_checkpoint_loader_accepts_only_complete_legacy_or_current_states():

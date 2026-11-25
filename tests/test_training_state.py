@@ -33,11 +33,13 @@ def test_league_actor_uses_utility_for_gae_and_rules_value_for_search():
     from jieqi_rl.game import Game
 
     class DifferentValueHeads(torch.nn.Module):
-        def forward(self, batch, *, include_outcome=False):
-            logits = torch.full((1, 8100), -torch.inf)
-            logits[0, batch.legal_actions[0]] = 0
+        def forward(self, batch, *, include_outcome=False, packed_policy=False, value_only=False):
+            assert packed_policy or value_only
+            logits = torch.zeros_like(batch.legal_actions, dtype=torch.float32)
             utility = torch.tensor([[5.0, 0, 0]])
             outcome = torch.tensor([[0.0, 0, 5.0]])
+            if value_only:
+                return outcome
             return (logits, utility, outcome) if include_outcome else (logits, utility)
 
     runtime = training.Runtime(torch.device("cpu"), rank=0, world_size=1, bf16=False)
@@ -46,8 +48,12 @@ def test_league_actor_uses_utility_for_gae_and_rules_value_for_search():
         observation = game.observe()
     decision, = actor.sample([observation])
     _, values = actor.search_predictions([observation])
+    no_logits, leaf_values = actor.search_predictions([observation], policy=False)
+    assert decision.action in observation.legal_actions
     assert decision.value > 0.9
     assert values[0] < -0.9
+    assert no_logits is None
+    assert leaf_values[0] == values[0]
 
 
 def test_resume_after_first_snapshot_was_written_but_iteration_was_not_committed(tmp_path, monkeypatch):

@@ -138,25 +138,23 @@ class Actor:
         self.runtime = runtime
         self.batch_size = batch_size
 
-    def _forward(self, rows, true_outcome):
-        with self.runtime.amp():
-            predictions = self.model(collate(rows, self.runtime.device), include_outcome=true_outcome)
-        return predictions[0].float(), predictions[-1]
-
-    def _chunks(self, observations, true_outcome=False):
+    def _chunks(self, observations):
         for start in range(0, len(observations), self.batch_size):
             group = observations[start : start + self.batch_size]
             rows = [encode_observation(observation) for observation in group]
-            yield group, rows, *self._forward(rows, true_outcome)
+            yield group, rows, collate(rows, self.runtime.device)
 
     @torch.inference_mode()
     def sample(self, observations, reward: RewardConfig = RewardConfig()) -> list[Decision]:
         """Sample the learner's moves, keeping what PPO needs to revisit each decision."""
         decisions = []
-        for group, rows, logits, wdl in self._chunks(observations):
-            policy = torch.distributions.Categorical(logits=logits, validate_args=False)
-            actions = policy.sample()
-            statistics = torch.stack((actions.float(), policy.log_prob(actions), expected_outcome(wdl, reward.draw)), -1)
+        for group, rows, batch in self._chunks(observations):
+            with self.runtime.amp():
+                logits, wdl = self.model(batch, packed_policy=True)
+            policy = torch.distributions.Categorical(logits=logits.float(), validate_args=False)
+            slots = policy.sample()
+            actions = batch.legal_actions.gather(1, slots[:, None]).squeeze(1)
+            statistics = torch.stack((actions.float(), policy.log_prob(slots), expected_outcome(wdl, reward.draw)), -1)
             for observation, row, (action, log_prob, value) in zip(group, rows, statistics.tolist(), strict=True):
                 potential = material_potential(observation) if reward.shaping else 0.0
                 decisions.append(Decision(row, int(action), log_prob, value, potential))
@@ -166,17 +164,34 @@ class Actor:
     def act(self, observations) -> list[int]:
         """Sample moves for a frozen opponent."""
         actions = []
-        for _, _, logits, _ in self._chunks(observations):
-            actions.extend(torch.distributions.Categorical(logits=logits, validate_args=False).sample().tolist())
+        for _, _, batch in self._chunks(observations):
+            with self.runtime.amp():
+                logits, _ = self.model(batch, packed_policy=True)
+            slots = torch.distributions.Categorical(logits=logits.float(), validate_args=False).sample()
+            actions.extend(batch.legal_actions.gather(1, slots[:, None]).squeeze(1).tolist())
         return actions
 
     @torch.inference_mode()
-    def search_predictions(self, observations):
+    def search_predictions(self, observations, *, policy=True):
         logits, values = [], []
-        for _, _, policy, wdl in self._chunks(observations, true_outcome=True):
-            logits.append(policy.cpu().numpy())
+        for _, _, batch in self._chunks(observations):
+            with self.runtime.amp():
+                if policy:
+                    moves, _, wdl = self.model(batch, include_outcome=True, packed_policy=True)
+                else:
+                    wdl = self.model(batch, include_outcome=True, value_only=True)
+            if policy:
+                logits.append(moves.float().cpu().numpy())
             values.append(expected_outcome(wdl).cpu().numpy())
-        return np.concatenate(logits), np.concatenate(values)
+        if not policy:
+            return None, np.concatenate(values)
+        width = max(batch.shape[1] for batch in logits)
+        joined = np.full((len(observations), width), -np.inf, dtype=np.float32)
+        offset = 0
+        for batch in logits:
+            joined[offset : offset + len(batch), :batch.shape[1]] = batch
+            offset += len(batch)
+        return joined, np.concatenate(values)
 
 
 def collect(model, config, pool, output, args, runtime, iteration, reward: RewardConfig):
@@ -242,7 +257,8 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
                 if uses_search:
                     if opponent not in searchers:
                         searchers[opponent] = Search(
-                            actor.search_predictions, candidates=args.search_candidates, worlds=args.search_worlds,
+                            compact_evaluator=actor.search_predictions, candidates=args.search_candidates,
+                            worlds=args.search_worlds,
                             depth=args.search_depth, batch_size=args.inference_batch,
                             rng=random.Random(rng.getrandbits(64)), deterministic=False,
                         )
@@ -305,7 +321,9 @@ def optimize(network, optimizer, samples: list[Sample], args, runtime):
         raise RuntimeError("Each rank must collect at least one learner decision")
     packing_started = time.monotonic()
     rollout = RolloutBatch.from_samples(samples, device)
-    packing_seconds = runtime.gather([time.monotonic() - packing_started])
+    action_slots = (rollout.inputs.legal_actions == rollout.actions[:, None]).float().argmax(1)
+    rank_data = runtime.gather([time.monotonic() - packing_started, len(samples)])
+    rank_sizes = [int(row[1]) for row in rank_data]
     advantages = rollout.advantages
     moments = torch.stack((advantages.sum(), advantages.square().sum(), advantages.new_tensor(len(samples))))
     total, squares, count = runtime.sum(moments).unbind()
@@ -313,18 +331,17 @@ def optimize(network, optimizer, samples: list[Sample], args, runtime):
     variance = (squares / count - mean.square()).clamp_min(0)
     advantages = (advantages - mean) / (variance + 1e-8).sqrt()
     # Every rank executes the same number of steps. Padding contributes no loss or statistics.
-    local_batches = (len(samples) + args.batch - 1) // args.batch
-    batches = torch.tensor(local_batches, device=device, dtype=torch.int32)
-    if runtime.world_size > 1:
-        dist.all_reduce(batches, op=dist.ReduceOp.MAX)
-    batch_count = batches.item()
-    metrics = torch.zeros(7, device=device)
+    global_counts = [sum(min(args.batch, max(0, size - start)) for size in rank_sizes)
+                     for start in range(0, max(rank_sizes), args.batch)]
+    metrics = np.zeros(6)
+    optimized_samples = 0
     gradient_norm = 0.0
     steps = 0
     stop = False
     for _ in range(args.epochs):
         order = torch.randperm(len(samples)).to(device)
-        for start in range(0, batch_count * args.batch, args.batch):
+        for index, global_count in enumerate(global_counts):
+            start = index * args.batch
             indices = order[start : start + args.batch]
             real = len(indices)
             if not real:
@@ -333,36 +350,35 @@ def optimize(network, optimizer, samples: list[Sample], args, runtime):
             selected_advantages = advantages.index_select(0, indices)
             optimizer.zero_grad(set_to_none=True)
             with runtime.amp():
-                logits, wdl, true_wdl = network(batch.inputs, include_outcome=True)
-            terms = ppo_terms(logits.float(), wdl.float(), batch.actions, batch.log_probs, selected_advantages,
+                logits, wdl, true_wdl = network(batch.inputs, include_outcome=True, packed_policy=True)
+            slots = action_slots.index_select(0, indices)
+            terms = ppo_terms(logits.float(), wdl.float(), slots, batch.log_probs, selected_advantages,
                               batch.targets, args.clip)
             outcome_loss = torch.nn.functional.cross_entropy(true_wdl.float(), batch.outcome_classes, reduction="none")
             terms = (*terms, outcome_loss)
             totals = torch.stack([term[:real].sum() for term in terms])
-            reported = runtime.sum(torch.cat((totals.detach(), totals.new_tensor([real]))))
-            if not torch.isfinite(reported).all().item():
-                raise RuntimeError("Non-finite PPO statistics")
             policy, value, entropy = totals[:3].unbind()
             loss = (policy + args.value_weight * value + args.outcome_weight * totals[5] - args.entropy * entropy)
-            loss = loss * runtime.world_size / reported[6]
+            loss = loss * (runtime.world_size / global_count)
             loss.backward()
             norm = torch.nn.utils.clip_grad_norm_(network.parameters(), args.grad_norm)
-            finite = runtime.sum(torch.isfinite(norm).to(torch.int32))
-            if finite.item() != runtime.world_size:
-                raise RuntimeError("Non-finite gradients")
+            reported = runtime.sum(torch.cat((totals.detach(), norm.float().reshape(1)))).tolist()
+            if not all(np.isfinite(reported)):
+                raise RuntimeError("Non-finite PPO statistics or gradients")
             optimizer.step()
-            metrics += reported
-            gradient_norm += norm.item()
+            metrics += reported[:6]
+            optimized_samples += global_count
+            gradient_norm += reported[6] / runtime.world_size
             steps += 1
-            if args.target_kl and (reported[3] / reported[6]).item() > args.target_kl:
+            if args.target_kl and reported[3] / global_count > args.target_kl:
                 stop = True
                 break
         if stop:
             break
-    policy, value, entropy, kl, clipped, outcome = (metrics[:6] / metrics[6]).tolist()
+    policy, value, entropy, kl, clipped, outcome = (metrics / optimized_samples).tolist()
     return dict(policy_loss=policy, value_loss=value, outcome_loss=outcome, entropy=entropy, kl=kl,
-                clip_fraction=clipped, rollout_pack_seconds=max(row[0] for row in packing_seconds),
-                grad_norm=gradient_norm / steps, optimizer_steps=steps, optimizer_samples=int(metrics[6].item()))
+                clip_fraction=clipped, rollout_pack_seconds=max(row[0] for row in rank_data),
+                grad_norm=gradient_norm / steps, optimizer_steps=steps, optimizer_samples=optimized_samples)
 
 
 def summarize(stats: dict, league: list[int]) -> dict:

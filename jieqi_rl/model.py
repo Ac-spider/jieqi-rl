@@ -276,9 +276,27 @@ class PolicyValueNet(nn.Module):
         illegal.scatter_(1, legal_actions, False)
         return scores.masked_fill(illegal[:, :-1], -torch.inf)
 
+    def _packed_policy(self, board: Tensor, black_to_move: Tensor, legal_actions: Tensor) -> Tensor:
+        padding = legal_actions == ACTIONS
+        actions = legal_actions.masked_fill(padding, 0)
+        # Project the canonical board once and score only the requested pairs.
+        origins = self.origins(board).float()
+        destinations = self.destinations(board).float()
+        order = torch.where(black_to_move[:, None], self.flipped_squares, self.squares)
+        origin_indexes = order.gather(1, actions // SQUARES)
+        destination_indexes = order.gather(1, actions % SQUARES)
+        width = self.config.action_width
+        origins = origins.gather(1, origin_indexes.unsqueeze(-1).expand(-1, -1, width))
+        destinations = destinations.gather(1, destination_indexes.unsqueeze(-1).expand(-1, -1, width))
+        with torch.autocast(device_type=board.device.type, enabled=False):
+            scores = (origins * destinations).sum(dim=-1) * width ** -0.5
+        return scores.masked_fill(padding, -torch.inf)
+
     def forward(
-        self, batch: ModelInput, *, include_outcome: bool = False,
-    ) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, Tensor]:
+        self, batch: ModelInput, *, include_outcome: bool = False, packed_policy: bool = False,
+        value_only: bool = False,
+    ) -> Tensor | tuple[Tensor, Tensor] | tuple[Tensor, Tensor, Tensor]:
+        """Score absolute or packed actions, or return just the selected WDL logits."""
         board = self.piece_embedding(batch.board)
         board = board + self.rank_embedding(self.ranks) + self.file_embedding(self.files)
         history = self.history_encoder(batch.history, batch.history_valid)
@@ -287,8 +305,12 @@ class PolicyValueNet(nn.Module):
         for block in self.blocks:
             tokens = block(tokens)
         tokens = self.output_norm(tokens)
-        logits = self._policy(tokens[:, :SQUARES], batch.black_to_move, batch.legal_actions)
         summary = tokens[:, SQUARES]
+        if value_only:
+            value_head = self.outcome if include_outcome else self.value
+            return value_head(summary).float()
+        policy_head = self._packed_policy if packed_policy else self._policy
+        logits = policy_head(tokens[:, :SQUARES], batch.black_to_move, batch.legal_actions)
         shaped = self.value(summary).float()
         if include_outcome:
             return logits, shaped, self.outcome(summary).float()
