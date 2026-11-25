@@ -8,6 +8,7 @@ import time
 from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
+from itertools import islice
 from pathlib import Path
 
 import numpy as np
@@ -230,7 +231,9 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
             ))
 
         # The referee holds the GIL for most of a ply, so games advance in a plain loop.
-        active = episodes.copy()
+        capacity = args.active_games_per_rank or args.games_per_rank
+        pending = iter(episodes)
+        active = list(islice(pending, capacity))
         stats = dict.fromkeys(STATS, 0.0)
         while active:
             started = time.monotonic()
@@ -275,6 +278,7 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
             stats["rollout_seconds_move"] += time.monotonic() - started
             stats["plies"] += len(active)
             active = [episode for episode in active if episode.game.outcome is None]
+            active.extend(islice(pending, capacity - len(active)))
 
         started = time.monotonic()
         samples = []
@@ -520,6 +524,7 @@ def train(args):
                                                 for phase in ROLLOUT_PHASES},
                     collection_settings=dict(
                         ranks=runtime.world_size, games_per_rank=args.games_per_rank,
+                        active_games_per_rank=args.active_games_per_rank or args.games_per_rank,
                         inference_batch_per_rank=args.inference_batch, device=args.device, bf16=args.bf16,
                     ),
                     optimizer_settings=dict(
@@ -548,6 +553,8 @@ def main(argv=None):
     parser.add_argument("--device", choices=("cpu", "cuda", "npu"), default="cpu")
     for switch in ("bf16", "resume", "smoke-model", "prioritized"):
         parser.add_argument(f"--{switch}", action="store_true")
+    parser.add_argument("--active-games-per-rank", type=int,
+                        help="refill active slots until the rank's fixed game quota has been admitted")
     for name, default in dict(iterations=100, seed=0, games_per_rank=64, inference_batch=64,
                               batch=64, epochs=3, snapshot_every=10, pool_size=16, search_start=21,
                               search_candidates=4, search_worlds=8, search_depth=1).items():
@@ -566,6 +573,8 @@ def main(argv=None):
                         args.search_candidates, args.search_worlds)
     if min(integer_settings) < 1 or args.search_depth < 0 or not 0 <= args.seed < 2**63:
         parser.error("Iteration, batch, pool and search counts must be positive, depth nonnegative, and seed in [0, 2**63)")
+    if args.active_games_per_rank is not None and not 1 <= args.active_games_per_rank <= args.games_per_rank:
+        parser.error("Active games per rank must be between one and games per rank")
     fractions = (args.recent_fraction, args.older_fraction, args.search_fraction)
     if not all(0 <= fraction <= 1 for fraction in fractions) or sum(fractions) > 1:
         parser.error("Opponent fractions must be nonnegative and sum to at most one")

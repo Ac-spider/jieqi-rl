@@ -1,10 +1,57 @@
 import json
 import math
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 import jieqi_rl.train as training
+
+
+def test_collection_refills_short_games_and_uses_every_scheduled_result(monkeypatch):
+    lengths = [1, 3, 1, 2]
+    opened = []
+    batches = []
+
+    class FixtureGame:
+        truth = "." * 90
+        outcome = None
+        turn = 0
+
+        def __init__(self, _seed):
+            self.id = len(opened)
+            opened.append(self.id)
+            self.left = lengths[self.id]
+
+        def observe(self):
+            return self
+
+        def step(self, _action):
+            self.left -= 1
+            self.turn = 1 - self.turn
+            if not self.left:
+                self.outcome = 0
+
+        def close(self):
+            assert self.left == 0
+
+    class FixtureActor:
+        def __init__(self, *_args):
+            pass
+
+        def sample(self, observations, _reward):
+            batches.append([observation.id for observation in observations])
+            return [training.Decision(None, 0, 0, 0) for _ in observations]
+
+    monkeypatch.setattr(training, "Game", FixtureGame)
+    monkeypatch.setattr(training, "Actor", FixtureActor)
+    args = SimpleNamespace(seed=1, inference_batch=2, games_per_rank=4, active_games_per_rank=2,
+                           prioritized=False, search_start=21, search_fraction=0., older_fraction=0.,
+                           recent_fraction=0., gae_lambda=.98)
+    samples, _, stats = training.collect(None, None, [], None, args, SimpleNamespace(rank=0), 1, training.RewardConfig())
+    assert batches == [[0, 1], [1, 2], [1, 3], [3]]
+    assert len(samples) == sum(lengths) and {sample.result for sample in samples} == {0}
+    assert dict(zip(training.STATS, stats, strict=True))["self_play_games"] == 4
 
 
 def test_legacy_adam_slots_continue_and_rules_head_starts_with_fresh_slots():
