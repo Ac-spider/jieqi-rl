@@ -23,11 +23,13 @@ class Decision:
 class Sample:
     decision: Decision
     advantage: float
-    target: Target  # Win, draw and loss shares the value head learns for this game.
+    target: Target  # Win, draw and loss shares for the utility head.
+    result: int  # Rules outcome from this player's view, independent of shaping.
 
 
 def episode_samples(
     decisions: Sequence[Decision], target: Target, gae_lambda: float, reward: RewardConfig = RewardConfig(),
+    *, result: int,
 ) -> list[Sample]:
     """GAE over one player's moves in chronological order, with a discount of one.
 
@@ -41,7 +43,7 @@ def episode_samples(
     for decision in reversed(decisions):
         baseline = decision.value + reward.shaping * decision.potential
         advantage = next_baseline - baseline + gae_lambda * advantage
-        samples.append(Sample(decision, advantage, target))
+        samples.append(Sample(decision, advantage, target, result))
         next_baseline = baseline
     samples.reverse()
     return samples

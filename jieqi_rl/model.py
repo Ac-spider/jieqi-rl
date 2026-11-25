@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
 
 import numpy as np
@@ -232,7 +232,7 @@ class HistoryEncoder(nn.Module):
 
 
 class PolicyValueNet(nn.Module):
-    """Shared board/history encoder with masked origin-destination and WDL heads."""
+    """Shared board/history encoder with policy, training WDL and rules WDL heads."""
 
     def __init__(self, config: ModelConfig = ModelConfig()) -> None:
         super().__init__()
@@ -249,11 +249,19 @@ class PolicyValueNet(nn.Module):
         self.origins = nn.Linear(config.width, config.action_width)
         self.destinations = nn.Linear(config.width, config.action_width)
         self.value = nn.Sequential(nn.Linear(config.width, 256), nn.GELU(), nn.Linear(256, 3))
+        self.outcome = nn.Sequential(nn.Linear(config.width, 256), nn.GELU(), nn.Linear(256, 3))
+        self._reset_outcome()
         squares = torch.arange(SQUARES)
         self.register_buffer("squares", squares, persistent=False)
         self.register_buffer("ranks", squares // 9, persistent=False)
         self.register_buffer("files", squares % 9, persistent=False)
         self.register_buffer("flipped_squares", torch.tensor(FLIPPED_SQUARES), persistent=False)
+
+    def _reset_outcome(self) -> None:
+        """Start the rules head at uniform WDL without inheriting shaped predictions."""
+        self.outcome[0].reset_parameters()
+        nn.init.zeros_(self.outcome[-1].weight)
+        nn.init.zeros_(self.outcome[-1].bias)
 
     def _policy(self, board: Tensor, black_to_move: Tensor, legal_actions: Tensor) -> Tensor:
         order = torch.where(black_to_move[:, None], self.flipped_squares, self.squares)
@@ -268,7 +276,9 @@ class PolicyValueNet(nn.Module):
         illegal.scatter_(1, legal_actions, False)
         return scores.masked_fill(illegal[:, :-1], -torch.inf)
 
-    def forward(self, batch: ModelInput) -> tuple[Tensor, Tensor]:
+    def forward(
+        self, batch: ModelInput, *, include_outcome: bool = False,
+    ) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, Tensor]:
         board = self.piece_embedding(batch.board)
         board = board + self.rank_embedding(self.ranks) + self.file_embedding(self.files)
         history = self.history_encoder(batch.history, batch.history_valid)
@@ -278,7 +288,24 @@ class PolicyValueNet(nn.Module):
             tokens = block(tokens)
         tokens = self.output_norm(tokens)
         logits = self._policy(tokens[:, :SQUARES], batch.black_to_move, batch.legal_actions)
-        return logits, self.value(tokens[:, SQUARES]).float()
+        summary = tokens[:, SQUARES]
+        shaped = self.value(summary).float()
+        if include_outcome:
+            return logits, shaped, self.outcome(summary).float()
+        return logits, shaped
+
+
+def load_policy_state(model: PolicyValueNet, state: Mapping[str, Tensor]) -> bool:
+    """Load a checkpoint strictly, allowing only a wholly absent legacy rules head."""
+    expected = set(model.state_dict())
+    supplied = set(state)
+    outcome_keys = {f"outcome.{key}" for key in model.outcome.state_dict()}
+    if expected - supplied == outcome_keys and supplied <= expected:
+        model.load_state_dict(state, strict=False)
+        model._reset_outcome()
+        return False
+    model.load_state_dict(state)
+    return True
 
 
 def expected_outcome(wdl_logits: Tensor, draw: float = 0.0) -> Tensor:
@@ -293,6 +320,8 @@ def evaluate_model(
     model: PolicyValueNet,
     observations: Sequence[Observation],
     device: torch.device | str,
+    *,
+    true_outcome: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Batched inference adapter for agents and rollout search."""
     if model.training:
@@ -300,5 +329,6 @@ def evaluate_model(
     device = torch.device(device)
     batch = encode_batch(observations, device)
     with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type in {"cuda", "npu"}):
-        policy, wdl = model(batch)
+        heads = model(batch, include_outcome=true_outcome)
+        policy, wdl = heads[0], heads[-1]
     return policy.cpu().numpy(), expected_outcome(wdl).cpu().numpy()

@@ -17,18 +17,20 @@ from torch.nn.parallel import DistributedDataParallel
 
 from .game import Game
 from .league import Snapshot, choose_snapshots
-from .model import ModelConfig, PolicyValueNet, collate, encode_observation, expected_outcome
+from .model import ModelConfig, PolicyValueNet, collate, encode_observation, expected_outcome, load_policy_state
 from .ppo import Decision, Sample, episode_samples, ppo_terms
 from .reward import RewardConfig, annealed, material_potential, true_material_lead
+from .rollout_batch import RolloutBatch
 from .search import Search
 
 # Per-rank collection statistics, summed across ranks before they are reported.
+ROLLOUT_PHASES = ("observe", "policy", "search", "move", "targets")
 STATS = (
     "learner_decisions", "plies", "red_wins", "draws", "black_wins",
     "self_play_games", "historical_opponent_games", "search_opponent_games",
     "search_opponent_wins", "search_opponent_draws", "search_opponent_losses",
     "utility_sum", "utility_squares", "residual_sum", "residual_squares", "draw_lead_sum",
-)
+) + tuple(f"rollout_seconds_{phase}" for phase in ROLLOUT_PHASES)
 DEFAULT_REWARD_SETTINGS = dict(shaping=1.0, draw_margin=1.0, draw_reward=0.0, material_iterations=100)
 STRICT_REWARD_SETTINGS = dict(shaping=0.0, draw_margin=0.0, draw_reward=0.0, material_iterations=0)
 
@@ -117,22 +119,35 @@ def save_training_state(path, model, optimizer, iteration, pool, seed, reward_se
     ), path)
 
 
+def restore_optimizer(optimizer, state, model, had_outcome):
+    if not had_outcome:
+        # Legacy weights kept their parameter order; the added outcome head has no Adam moments yet.
+        current, = optimizer.state_dict()["param_groups"]
+        old, = state["param_groups"]
+        added = len(list(model.outcome.parameters()))
+        params = current["params"]
+        if old["params"] != params[:-added]:
+            raise ValueError("The legacy optimizer parameter layout is incompatible")
+        state = dict(state, param_groups=[dict(old, params=params)])
+    optimizer.load_state_dict(state)
+
+
 class Actor:
     def __init__(self, model, runtime: Runtime, batch_size: int):
         self.model = model.eval()
         self.runtime = runtime
         self.batch_size = batch_size
 
-    def _forward(self, rows):
+    def _forward(self, rows, true_outcome):
         with self.runtime.amp():
-            logits, wdl = self.model(collate(rows, self.runtime.device))
-        return logits.float(), wdl
+            predictions = self.model(collate(rows, self.runtime.device), include_outcome=true_outcome)
+        return predictions[0].float(), predictions[-1]
 
-    def _chunks(self, observations):
+    def _chunks(self, observations, true_outcome=False):
         for start in range(0, len(observations), self.batch_size):
             group = observations[start : start + self.batch_size]
             rows = [encode_observation(observation) for observation in group]
-            yield group, rows, *self._forward(rows)
+            yield group, rows, *self._forward(rows, true_outcome)
 
     @torch.inference_mode()
     def sample(self, observations, reward: RewardConfig = RewardConfig()) -> list[Decision]:
@@ -141,11 +156,10 @@ class Actor:
         for group, rows, logits, wdl in self._chunks(observations):
             policy = torch.distributions.Categorical(logits=logits, validate_args=False)
             actions = policy.sample()
-            log_probs = policy.log_prob(actions).tolist()
-            values = expected_outcome(wdl, reward.draw).tolist()
-            for observation, row, action, log_prob, value in zip(group, rows, actions.tolist(), log_probs, values):
+            statistics = torch.stack((actions.float(), policy.log_prob(actions), expected_outcome(wdl, reward.draw)), -1)
+            for observation, row, (action, log_prob, value) in zip(group, rows, statistics.tolist(), strict=True):
                 potential = material_potential(observation) if reward.shaping else 0.0
-                decisions.append(Decision(row, action, log_prob, value, potential))
+                decisions.append(Decision(row, int(action), log_prob, value, potential))
         return decisions
 
     @torch.inference_mode()
@@ -159,7 +173,7 @@ class Actor:
     @torch.inference_mode()
     def search_predictions(self, observations):
         logits, values = [], []
-        for _, _, policy, wdl in self._chunks(observations):
+        for _, _, policy, wdl in self._chunks(observations, true_outcome=True):
             logits.append(policy.cpu().numpy())
             values.append(expected_outcome(wdl).cpu().numpy())
         return np.concatenate(logits), np.concatenate(values)
@@ -170,6 +184,7 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
     deal_rng = random.Random(f"deal/{args.seed}/{iteration}/{runtime.rank}")
     learner = Actor(model, runtime, args.inference_batch)
     opponents = {}
+    outcome_snapshots = set()
     searchers = {}
     episodes = []
     scores = {snapshot.iteration: [0, 0, 0] for snapshot in pool}
@@ -190,19 +205,22 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
             if snapshot is not None and snapshot.iteration not in opponents:
                 frozen = PolicyValueNet(config)
                 payload = torch.load(output / snapshot.filename, map_location="cpu", weights_only=True)
-                frozen.load_state_dict(payload["model"])
+                if load_policy_state(frozen, payload["model"]):
+                    outcome_snapshots.add(snapshot.iteration)
                 del payload
                 opponents[snapshot.iteration] = Actor(frozen.to(runtime.device), runtime, args.inference_batch)
             episodes.append(Episode(
                 Game(deal_rng.getrandbits(64)), snapshot.iteration if snapshot else None,
-                rng.randrange(2), search and snapshot is not None,
+                rng.randrange(2), search and snapshot is not None and snapshot.iteration in outcome_snapshots,
             ))
 
         # The referee holds the GIL for most of a ply, so games advance in a plain loop.
         active = episodes.copy()
         stats = dict.fromkeys(STATS, 0.0)
         while active:
+            started = time.monotonic()
             observations = [episode.game.observe() for episode in active]
+            stats["rollout_seconds_observe"] += time.monotonic() - started
             learner_batch = []
             opponent_batches = defaultdict(list)
             for index, episode in enumerate(active):
@@ -211,13 +229,16 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
                 else:
                     opponent_batches[episode.opponent, episode.search].append(index)
             actions = [None] * len(active)
+            started = time.monotonic()
             decisions = learner.sample([observations[index] for index in learner_batch], reward)
+            stats["rollout_seconds_policy"] += time.monotonic() - started
             for index, decision in zip(learner_batch, decisions, strict=True):
                 actions[index] = decision.action
                 active[index].decisions[observations[index].turn].append(decision)
             for (opponent, uses_search), indices in opponent_batches.items():
                 actor = opponents[opponent]
                 batch = [observations[index] for index in indices]
+                started = time.monotonic()
                 if uses_search:
                     if opponent not in searchers:
                         searchers[opponent] = Search(
@@ -226,15 +247,20 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
                             rng=random.Random(rng.getrandbits(64)), deterministic=False,
                         )
                     chosen = searchers[opponent].select(batch)
+                    stats["rollout_seconds_search"] += time.monotonic() - started
                 else:
                     chosen = actor.act(batch)
+                    stats["rollout_seconds_policy"] += time.monotonic() - started
                 for index, action in zip(indices, chosen, strict=True):
                     actions[index] = action
+            started = time.monotonic()
             for episode, action in zip(active, actions, strict=True):
                 episode.game.step(action)
+            stats["rollout_seconds_move"] += time.monotonic() - started
             stats["plies"] += len(active)
             active = [episode for episode in active if episode.game.outcome is None]
 
+        started = time.monotonic()
         samples = []
         for episode in episodes:
             result = episode.game.outcome
@@ -243,8 +269,9 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
             if not result:
                 stats["draw_lead_sum"] += abs(lead)
             for color, decisions in enumerate(episode.decisions):
-                target = reward.target(*((result, lead) if color == 0 else (-result, -lead)))
-                samples.extend(episode_samples(decisions, target, args.gae_lambda, reward))
+                actor_result, actor_lead = (result, lead) if color == 0 else (-result, -lead)
+                target = reward.target(actor_result, actor_lead)
+                samples.extend(episode_samples(decisions, target, args.gae_lambda, reward, result=actor_result))
             if episode.opponent is None:
                 stats["self_play_games"] += 1
             elif episode.search:
@@ -263,6 +290,7 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
             residual = utility - sample.decision.value
             stats["residual_sum"] += residual
             stats["residual_squares"] += residual * residual
+        stats["rollout_seconds_targets"] += time.monotonic() - started
         return samples, scores, [stats[name] for name in STATS]
     finally:
         for episode in episodes:
@@ -272,50 +300,51 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
 def optimize(network, optimizer, samples: list[Sample], args, runtime):
     network.train()
     device = runtime.device
-    advantages = torch.tensor([row.advantage for row in samples], device=device)
+    nonempty = runtime.sum(torch.tensor(int(bool(samples)), device=device, dtype=torch.int32))
+    if nonempty.item() != runtime.world_size:
+        raise RuntimeError("Each rank must collect at least one learner decision")
+    packing_started = time.monotonic()
+    rollout = RolloutBatch.from_samples(samples, device)
+    packing_seconds = runtime.gather([time.monotonic() - packing_started])
+    advantages = rollout.advantages
     moments = torch.stack((advantages.sum(), advantages.square().sum(), advantages.new_tensor(len(samples))))
     total, squares, count = runtime.sum(moments).unbind()
-    if count.item() == 0:
-        raise RuntimeError("No learner decisions were collected")
     mean = total / count
     variance = (squares / count - mean.square()).clamp_min(0)
     advantages = (advantages - mean) / (variance + 1e-8).sqrt()
     # Every rank executes the same number of steps. Padding contributes no loss or statistics.
-    nonempty = runtime.sum(torch.tensor(int(bool(samples)), device=device, dtype=torch.int32))
-    if nonempty.item() != runtime.world_size:
-        raise RuntimeError("Each rank must collect at least one learner decision")
     local_batches = (len(samples) + args.batch - 1) // args.batch
     batches = torch.tensor(local_batches, device=device, dtype=torch.int32)
     if runtime.world_size > 1:
         dist.all_reduce(batches, op=dist.ReduceOp.MAX)
     batch_count = batches.item()
-    metrics = torch.zeros(6, device=device)
+    metrics = torch.zeros(7, device=device)
     gradient_norm = 0.0
     steps = 0
     stop = False
     for _ in range(args.epochs):
-        order = torch.randperm(len(samples)).tolist()
+        order = torch.randperm(len(samples)).to(device)
         for start in range(0, batch_count * args.batch, args.batch):
             indices = order[start : start + args.batch]
             real = len(indices)
             if not real:
-                indices = [0]
-            batch = [samples[index] for index in indices]
-            actions = torch.tensor([row.decision.action for row in batch], device=device)
-            old = torch.tensor([row.decision.log_prob for row in batch], device=device)
-            targets = torch.tensor([row.target for row in batch], device=device)
-            selected_advantages = advantages[torch.tensor(indices, device=device)]
-            inputs = collate([row.decision.encoded for row in batch], device)
+                indices = order[:1]
+            batch = rollout.index_select(indices)
+            selected_advantages = advantages.index_select(0, indices)
             optimizer.zero_grad(set_to_none=True)
             with runtime.amp():
-                logits, wdl = network(inputs)
-            terms = ppo_terms(logits.float(), wdl.float(), actions, old, selected_advantages, targets, args.clip)
+                logits, wdl, true_wdl = network(batch.inputs, include_outcome=True)
+            terms = ppo_terms(logits.float(), wdl.float(), batch.actions, batch.log_probs, selected_advantages,
+                              batch.targets, args.clip)
+            outcome_loss = torch.nn.functional.cross_entropy(true_wdl.float(), batch.outcome_classes, reduction="none")
+            terms = (*terms, outcome_loss)
             totals = torch.stack([term[:real].sum() for term in terms])
             reported = runtime.sum(torch.cat((totals.detach(), totals.new_tensor([real]))))
             if not torch.isfinite(reported).all().item():
                 raise RuntimeError("Non-finite PPO statistics")
             policy, value, entropy = totals[:3].unbind()
-            loss = (policy + args.value_weight * value - args.entropy * entropy) * runtime.world_size / reported[5]
+            loss = (policy + args.value_weight * value + args.outcome_weight * totals[5] - args.entropy * entropy)
+            loss = loss * runtime.world_size / reported[6]
             loss.backward()
             norm = torch.nn.utils.clip_grad_norm_(network.parameters(), args.grad_norm)
             finite = runtime.sum(torch.isfinite(norm).to(torch.int32))
@@ -325,14 +354,15 @@ def optimize(network, optimizer, samples: list[Sample], args, runtime):
             metrics += reported
             gradient_norm += norm.item()
             steps += 1
-            if args.target_kl and (reported[3] / reported[5]).item() > args.target_kl:
+            if args.target_kl and (reported[3] / reported[6]).item() > args.target_kl:
                 stop = True
                 break
         if stop:
             break
-    policy, value, entropy, kl, clipped = (metrics[:5] / metrics[5]).tolist()
-    return dict(policy_loss=policy, value_loss=value, entropy=entropy, kl=kl, clip_fraction=clipped,
-                grad_norm=gradient_norm / steps, optimizer_steps=steps, optimizer_samples=int(metrics[5].item()))
+    policy, value, entropy, kl, clipped, outcome = (metrics[:6] / metrics[6]).tolist()
+    return dict(policy_loss=policy, value_loss=value, outcome_loss=outcome, entropy=entropy, kl=kl,
+                clip_fraction=clipped, rollout_pack_seconds=max(row[0] for row in packing_seconds),
+                grad_norm=gradient_norm / steps, optimizer_steps=steps, optimizer_samples=int(metrics[6].item()))
 
 
 def summarize(stats: dict, league: list[int]) -> dict:
@@ -401,8 +431,9 @@ def train(args):
             config = ModelConfig.small() if args.smoke_model else ModelConfig()
         torch.manual_seed(args.seed)
         model = PolicyValueNet(config)
+        had_outcome = True
         if checkpoint:
-            model.load_state_dict(checkpoint["model"])
+            had_outcome = load_policy_state(model, checkpoint["model"])
         model.to(runtime.device)
         network = model
         if runtime.world_size > 1:
@@ -411,7 +442,7 @@ def train(args):
         optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
         first = 1
         if checkpoint:
-            optimizer.load_state_dict(checkpoint["optimizer"])
+            restore_optimizer(optimizer, checkpoint["optimizer"], model, had_outcome)
             for group in optimizer.param_groups:
                 group["lr"] = args.lr
             first = checkpoint["iteration"] + 1
@@ -444,6 +475,7 @@ def train(args):
             optimization_started = time.monotonic()
             metrics = optimize(network, optimizer, samples, args, runtime)
             optimization_seconds = time.monotonic() - optimization_started
+            checkpoint_started = time.monotonic()
             if iteration % args.snapshot_every == 0:
                 pool.append(Snapshot(iteration))
                 pool = pool[-args.pool_size:]
@@ -451,6 +483,7 @@ def train(args):
                     atomic_save(dict(model_config=asdict(config), model=model.state_dict()), output / pool[-1].filename)
             if runtime.rank == 0:
                 save_training_state(last, model, optimizer, iteration, pool, args.seed, reward_settings)
+                checkpoint_seconds = time.monotonic() - checkpoint_started
             local_measurements = [sampled - started, optimization_seconds, time.monotonic() - started]
             if memory_backend is not None:
                 local_measurements += [memory_backend.max_memory_allocated(runtime.device) / 2**20,
@@ -466,6 +499,9 @@ def train(args):
                     iteration=iteration, **summarize(stats_by_name, league),
                     shaping=reward.shaping, draw_margin=reward.draw_margin, draw_reward=reward.draw,
                     reward_settings=reward_settings,
+                    checkpoint_seconds=checkpoint_seconds,
+                    rollout_phase_mean_seconds={phase: stats_by_name[f"rollout_seconds_{phase}"] / runtime.world_size
+                                                for phase in ROLLOUT_PHASES},
                     collection_settings=dict(
                         ranks=runtime.world_size, games_per_rank=args.games_per_rank,
                         inference_batch_per_rank=args.inference_batch, device=args.device, bf16=args.bf16,
@@ -473,7 +509,8 @@ def train(args):
                     optimizer_settings=dict(
                         lr=args.lr, batch_per_rank=args.batch, nominal_global_batch=args.batch * runtime.world_size,
                         epochs=args.epochs, clip=args.clip, target_kl=args.target_kl, grad_norm=args.grad_norm,
-                        entropy=args.entropy, value_weight=args.value_weight, gae_lambda=args.gae_lambda,
+                        entropy=args.entropy, value_weight=args.value_weight, outcome_weight=args.outcome_weight,
+                        gae_lambda=args.gae_lambda,
                     ),
                     **summarize_timings([item[:3] for item in measurements], stats_by_name["plies"],
                                         stats_by_name["learner_decisions"]),
@@ -500,6 +537,7 @@ def main(argv=None):
                               search_candidates=4, search_worlds=8, search_depth=1).items():
         parser.add_argument(f"--{name.replace('_', '-')}", type=int, default=default)
     for name, default in dict(lr=1e-4, clip=0.2, gae_lambda=0.98, entropy=0.01, value_weight=0.5,
+                              outcome_weight=0.25,
                               grad_norm=1.0, target_kl=0.03, recent_fraction=0.3, older_fraction=0.1,
                               search_fraction=0.1).items():
         parser.add_argument(f"--{name.replace('_', '-')}", type=float, default=default)
@@ -516,7 +554,7 @@ def main(argv=None):
     if not all(0 <= fraction <= 1 for fraction in fractions) or sum(fractions) > 1:
         parser.error("Opponent fractions must be nonnegative and sum to at most one")
     if not (args.lr > 0 and 0 < args.clip < 1 and 0 <= args.gae_lambda <= 1 and args.grad_norm > 0
-            and args.target_kl >= 0 and args.entropy >= 0 and args.value_weight >= 0):
+            and args.target_kl >= 0 and args.entropy >= 0 and args.value_weight >= 0 and args.outcome_weight > 0):
         parser.error("Invalid PPO hyperparameters")
     reward = resolve_reward_settings(args, checkpoint=None)
     if not (-1 <= reward["draw_reward"] <= 1 and reward["shaping"] >= 0 and 0 <= reward["draw_margin"] <= 1

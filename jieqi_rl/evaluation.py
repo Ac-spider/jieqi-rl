@@ -229,14 +229,20 @@ class Competitor:
         if settings.device.split(":", 1)[0] == "npu":
             import torch_npu  # noqa: F401
         from .game import Game
-        from .model import ModelConfig, PolicyValueNet, evaluate_model
+        from .model import ModelConfig, PolicyValueNet, evaluate_model, load_policy_state
 
         checkpoint = torch.load(value, map_location="cpu", weights_only=True)
         device = torch.device(settings.device)
         net = PolicyValueNet(ModelConfig(**checkpoint["model_config"]))
-        net.load_state_dict(checkpoint["model"])
+        has_outcome = load_policy_state(net, checkpoint["model"])
+        use_outcome = self.kind == "search"
+        if use_outcome and not has_outcome:
+            raise ValueError(
+                f"{value}: search requires a rule-outcome value head. "
+                "Resume training to learn that head, or use direct or sample evaluation."
+            )
         net.to(device).eval()
-        self.predict = lambda observations: evaluate_model(net, observations, device)
+        self.predict = lambda observations: evaluate_model(net, observations, device, true_outcome=use_outcome)
         # Pay one-time device and kernel start-up here, not on the clock of the first move.
         with Game(0) as game:
             self.predict([game.observe()])

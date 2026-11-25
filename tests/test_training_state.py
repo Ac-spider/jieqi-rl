@@ -7,6 +7,49 @@ import torch
 import jieqi_rl.train as training
 
 
+def test_legacy_adam_slots_continue_and_rules_head_starts_with_fresh_slots():
+    model = training.PolicyValueNet(training.ModelConfig.small())
+    old_parameters = [param for name, param in model.named_parameters() if not name.startswith("outcome.")]
+    old_optimizer = torch.optim.AdamW(old_parameters, lr=1e-4)
+    first = old_parameters[0]
+    first.sum().backward()
+    old_optimizer.step()
+    old = old_optimizer.state_dict()
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+    training.restore_optimizer(optimizer, old, model, had_outcome=False)
+    assert optimizer.state[first]["step"].item() == 1
+    torch.testing.assert_close(optimizer.state[first]["exp_avg"], old["state"][0]["exp_avg"])
+    outcome_parameter = next(model.outcome.parameters())
+    assert outcome_parameter not in optimizer.state
+    optimizer.zero_grad()
+    (first.sum() + outcome_parameter.sum()).backward()
+    optimizer.step()
+    assert optimizer.state[first]["step"].item() == 2
+    assert optimizer.state[outcome_parameter]["step"].item() == 1
+
+
+def test_league_actor_uses_utility_for_gae_and_rules_value_for_search():
+    from jieqi_rl.game import Game
+
+    class DifferentValueHeads(torch.nn.Module):
+        def forward(self, batch, *, include_outcome=False):
+            logits = torch.full((1, 8100), -torch.inf)
+            logits[0, batch.legal_actions[0]] = 0
+            utility = torch.tensor([[5.0, 0, 0]])
+            outcome = torch.tensor([[0.0, 0, 5.0]])
+            return (logits, utility, outcome) if include_outcome else (logits, utility)
+
+    runtime = training.Runtime(torch.device("cpu"), rank=0, world_size=1, bf16=False)
+    actor = training.Actor(DifferentValueHeads(), runtime, batch_size=1)
+    with Game(17) as game:
+        observation = game.observe()
+    decision, = actor.sample([observation])
+    _, values = actor.search_predictions([observation])
+    assert decision.value > 0.9
+    assert values[0] < -0.9
+
+
 def test_resume_after_first_snapshot_was_written_but_iteration_was_not_committed(tmp_path, monkeypatch):
     class Interrupted(Exception):
         pass

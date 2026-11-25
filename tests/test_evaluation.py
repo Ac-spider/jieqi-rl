@@ -123,8 +123,11 @@ class EvaluationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "model.pt"
             net = PolicyValueNet(ModelConfig.small())
-            torch.save(dict(model_config=asdict(net.config), model=net.state_dict()), path)
+            legacy = {key: value for key, value in net.state_dict().items() if not key.startswith("outcome.")}
+            torch.save(dict(model_config=asdict(net.config), model=legacy), path)
             settings = Settings(pairs=1, seed=5, max_plies=12, movetime_ms=5000)
+            with self.assertRaisesRegex(ValueError, "search requires a rule-outcome value head"):
+                Competitor(f"search:{path}", settings)
             sampled, direct = Competitor(f"sample:{path}", settings), Competitor(f"direct:{path}", settings)
             summary = evaluate(sampled, direct, settings)["summary"]
             self.assertEqual(summary["technical_by_player"], {"a": {}, "b": {}})
@@ -135,6 +138,28 @@ class EvaluationTest(unittest.TestCase):
                 self.assertEqual(moves, [same(obs) for _ in range(16)])
                 self.assertNotEqual(moves, [other(obs) for _ in range(16)])
                 self.assertTrue(set(moves) <= set(obs.legal_actions))
+
+    def test_search_uses_rule_outcomes_instead_of_shaped_values(self):
+        import torch
+        from jieqi_rl.model import ModelConfig, PolicyValueNet
+
+        with tempfile.TemporaryDirectory() as folder, Game(3) as game:
+            path = Path(folder) / "model.pt"
+            net = PolicyValueNet(ModelConfig.small())
+            with torch.no_grad():
+                net.value[-1].weight.zero_()
+                net.value[-1].bias.copy_(torch.tensor([2.0, 0.0, -2.0]))
+                net.outcome[-1].weight.zero_()
+                net.outcome[-1].bias.copy_(torch.tensor([-2.0, 0.0, 2.0]))
+            torch.save(dict(model_config=asdict(net.config), model=net.state_dict()), path)
+            settings = Settings(candidates=2, worlds=1, depth=0)
+            searched = Competitor(f"search:{path}", settings)
+            direct = Competitor(f"direct:{path}", settings)
+            obs = game.observe()
+            self.assertLess(float(searched.predict([obs])[1][0]), -0.8)
+            self.assertGreater(float(direct.predict([obs])[1][0]), 0.8)
+            with searched.player(0) as player:
+                self.assertIn(player(obs), obs.legal_actions)
 
     def test_summary_excludes_unpaired_faults(self):
         pairs = [

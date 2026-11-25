@@ -21,6 +21,7 @@ from jieqi_rl.model import (
     encode_observation,
     evaluate_model,
     expected_outcome,
+    load_policy_state,
 )
 
 
@@ -191,3 +192,40 @@ def test_training_and_collection_modes_output_match():
         eval_policy, eval_value = net.eval()(batch)
     torch.testing.assert_close(train_policy, eval_policy)
     torch.testing.assert_close(train_value, eval_value)
+
+
+def test_rules_outcome_does_not_change_the_existing_policy_and_value_api():
+    net = PolicyValueNet(ModelConfig.small()).eval()
+    observation = position()
+    batch = encode_batch([observation])
+    with torch.inference_mode():
+        net.value[-1].weight.zero_()
+        net.value[-1].bias.copy_(torch.tensor([2.0, 0.0, -2.0]))
+        policy, shaped = net(batch)
+        full_policy, full_shaped, outcome = net(batch, include_outcome=True)
+    torch.testing.assert_close(full_policy, policy)
+    torch.testing.assert_close(full_shaped, shaped)
+    torch.testing.assert_close(outcome, torch.zeros_like(outcome))
+    assert evaluate_model(net, [observation], "cpu")[1][0] > 0
+    assert evaluate_model(net, [observation], "cpu", true_outcome=True)[1][0] == pytest.approx(0)
+
+
+def test_policy_checkpoint_loader_accepts_only_complete_legacy_or_current_states():
+    source = PolicyValueNet(ModelConfig.small())
+    with torch.no_grad():
+        source.outcome[-1].bias.copy_(torch.tensor([1.0, 2.0, 3.0]))
+    model = PolicyValueNet(ModelConfig.small())
+    state = source.state_dict()
+    assert load_policy_state(model, state)
+    torch.testing.assert_close(model.outcome[-1].bias, source.outcome[-1].bias)
+
+    legacy = {key: tensor for key, tensor in state.items() if not key.startswith("outcome.")}
+    assert not load_policy_state(model, legacy)
+    torch.testing.assert_close(model.value[-1].bias, source.value[-1].bias)
+    torch.testing.assert_close(model.outcome[-1].bias, torch.zeros(3))
+    with pytest.raises(RuntimeError, match="outcome"):
+        load_policy_state(model, legacy | {"outcome.2.bias": state["outcome.2.bias"]})
+    with pytest.raises(RuntimeError, match="value.2.bias"):
+        load_policy_state(model, {key: tensor for key, tensor in legacy.items() if key != "value.2.bias"})
+    with pytest.raises(RuntimeError, match="unexpected_head"):
+        load_policy_state(model, legacy | {"unexpected_head": torch.zeros(3)})

@@ -11,17 +11,18 @@ WIN, DRAW, LOSS = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
 
 def test_terminal_advantages_follow_each_players_own_timeline():
     decisions = [Decision(None, 0, 0, 0.2), Decision(None, 1, 0, -0.1)]
-    win = episode_samples(decisions, WIN, 0.5)
-    loss = episode_samples(decisions, LOSS, 0.5)
+    win = episode_samples(decisions, WIN, 0.5, result=1)
+    loss = episode_samples(decisions, LOSS, 0.5, result=-1)
     assert [sample.advantage for sample in win] == pytest.approx([0.25, 1.1])
     assert [sample.advantage for sample in loss] == pytest.approx([-0.75, -0.9])
     assert [sample.target for sample in win] == [WIN, WIN]
     assert [sample.target for sample in loss] == [LOSS, LOSS]
+    assert [sample.result for sample in win + loss] == [1, 1, -1, -1]
 
 
 def test_draw_utility_is_the_terminal_baseline_but_not_the_value_target():
     decisions = [Decision(None, 0, 0, 0.3)]
-    (sample,) = episode_samples(decisions, DRAW, 0.9, RewardConfig(draw=-0.2))
+    (sample,) = episode_samples(decisions, DRAW, 0.9, RewardConfig(draw=-0.2), result=0)
     assert sample.advantage == pytest.approx(-0.5)
     assert sample.target == DRAW
 
@@ -29,8 +30,9 @@ def test_draw_utility_is_the_terminal_baseline_but_not_the_value_target():
 def test_graded_draw_reaches_both_the_advantage_and_the_value_target():
     reward = RewardConfig(draw_margin=1.0)
     target = reward.target(0, lead=4.0)  # Drawn, four soldiers ahead.
-    (sample,) = episode_samples([Decision(None, 0, 0, 0.1)], target, 0.9, reward)
+    (sample,) = episode_samples([Decision(None, 0, 0, 0.1)], target, 0.9, reward, result=0)
     assert sample.target == pytest.approx((0.4, 0.6, 0.0))
+    assert sample.result == 0
     assert sample.advantage == pytest.approx(0.4 - 0.1)
 
 
@@ -51,13 +53,13 @@ def test_shaped_baseline_equals_gae_over_potential_based_rewards():
     expected = [
         sum(gae_lambda ** ahead * delta for ahead, delta in enumerate(deltas[step:])) for step in range(count)
     ]
-    samples = episode_samples(decisions, target, gae_lambda, reward)
+    samples = episode_samples(decisions, target, gae_lambda, reward, result=0)
     assert [sample.advantage for sample in samples] == pytest.approx(expected)
 
     # The shaped rewards of a whole game sum to the outcome minus the first potential,
     # so with lambda one every advantage ignores the potentials that came afterwards.
     assert sum(rewards) == pytest.approx(utility - reward.shaping * potentials[0])
-    exact = episode_samples(decisions, target, 1.0, reward)
+    exact = episode_samples(decisions, target, 1.0, reward, result=0)
     assert [sample.advantage for sample in exact] == pytest.approx([
         utility - decision.value - reward.shaping * decision.potential for decision in decisions
     ])
