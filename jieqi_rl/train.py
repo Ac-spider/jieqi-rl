@@ -558,7 +558,8 @@ def train(args):
                 pool.append(Snapshot(iteration))
                 pool = pool[-args.pool_size:]
                 if runtime.rank == 0:
-                    atomic_save(dict(model_config=asdict(config), model=model.state_dict()), output / pool[-1].filename)
+                    weights = {name: parameter.detach().cpu() for name, parameter in model.state_dict().items()}
+                    atomic_save(dict(model_config=asdict(config), model=weights), output / pool[-1].filename)
             if runtime.rank == 0:
                 save_training_state(last, model, optimizer, iteration, pool, args.seed, reward_settings)
                 checkpoint_seconds = time.monotonic() - checkpoint_started

@@ -99,6 +99,8 @@ torchrun --standalone --nproc-per-node=8 -m jieqi_rl.train --device npu --bf16 -
 
 `python scripts/monitor_training.py RUN_DIR --expected-iterations 100` 读取当前进程、指标和最近日志，输出健康状态及趋势。`--reference-model` 使用约 2,600 万参数的八层同构网络，可以在另一块设备上同步训练，随后冻结检查点作为固定对手。
 
+需要在 CUDA 或 CPU 机器评测旧的昇腾检查点时，可先在昇腾端运行 `python scripts/export_policy.py SOURCE.pt PORTABLE.pt --source-npu`，导出 CPU 权重用于对打。可恢复训练的原文件保留优化器状态。
+
 裁判调用大部分时间持有 GIL，线程池实测没有加速，所以对局在单线程里顺序推进，原来的 `--workers` 参数已去掉。
 
 ## 配对评测
