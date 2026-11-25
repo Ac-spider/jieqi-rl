@@ -16,22 +16,29 @@ import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 
+from .diagnostics import POLICY_TOTALS, WDL_TOTALS, policy_rows, summarize_policy, summarize_wdl, wdl_totals
 from .game import Game
 from .league import Snapshot, choose_snapshots
 from .model import ModelConfig, PolicyValueNet, collate, encode_observation, expected_outcome, load_policy_state
 from .ppo import Decision, Sample, episode_samples, ppo_terms
-from .reward import RewardConfig, annealed, material_potential, true_material_lead
+from .reward import FULL_MATERIAL, RewardConfig, annealed, material_potential, true_material_lead
 from .rollout_batch import RolloutBatch
 from .search import Search
 
 # Per-rank collection statistics, summed across ranks before they are reported.
 ROLLOUT_PHASES = ("observe", "policy", "search", "move", "targets")
+POLICY_PHASES = ("all", "opening", "middle", "late")
+GAME_LENGTH_LIMIT = 2560
+GAME_DIAGNOSTIC_COUNTS = ("material_lead_wins", "material_lead_draws", "material_lead_losses",
+                          "draw_at_no_capture_limit", "draw_at_repeated_position")
 STATS = (
     "learner_decisions", "plies", "red_wins", "draws", "black_wins",
     "self_play_games", "historical_opponent_games", "search_opponent_games",
     "search_opponent_wins", "search_opponent_draws", "search_opponent_losses",
     "utility_sum", "utility_squares", "residual_sum", "residual_squares", "draw_lead_sum",
-) + tuple(f"rollout_seconds_{phase}" for phase in ROLLOUT_PHASES)
+) + tuple(f"rollout_seconds_{phase}" for phase in ROLLOUT_PHASES) + GAME_DIAGNOSTIC_COUNTS + tuple(
+    f"policy/{phase}/{field}" for phase in POLICY_PHASES for field in POLICY_TOTALS
+) + tuple(f"wdl/{field}" for field in WDL_TOTALS) + tuple(f"length/{plies}" for plies in range(GAME_LENGTH_LIMIT + 1))
 DEFAULT_REWARD_SETTINGS = dict(shaping=1.0, draw_margin=1.0, draw_reward=0.0, material_iterations=100)
 STRICT_REWARD_SETTINGS = dict(shaping=0.0, draw_margin=0.0, draw_reward=0.0, material_iterations=0)
 
@@ -90,6 +97,7 @@ class Episode:
     learner_color: int
     search: bool
     decisions: tuple[list[Decision], list[Decision]] = field(default_factory=lambda: ([], []))
+    plies: int = 0
 
     @property
     def learner_turn(self) -> bool:
@@ -138,6 +146,7 @@ class Actor:
         self.model = model.eval()
         self.runtime = runtime
         self.batch_size = batch_size
+        self.policy_statistics = torch.zeros((len(POLICY_PHASES), len(POLICY_TOTALS)), device=runtime.device)
 
     def _chunks(self, observations):
         for start in range(0, len(observations), self.batch_size):
@@ -151,14 +160,24 @@ class Actor:
         decisions = []
         for group, rows, batch in self._chunks(observations):
             with self.runtime.amp():
-                logits, wdl = self.model(batch, packed_policy=True)
+                logits, wdl, true_wdl = self.model(batch, packed_policy=True, include_outcome=True)
             policy = torch.distributions.Categorical(logits=logits.float(), validate_args=False)
             slots = policy.sample()
             actions = batch.legal_actions.gather(1, slots[:, None]).squeeze(1)
-            statistics = torch.stack((actions.float(), policy.log_prob(slots), expected_outcome(wdl, reward.draw)), -1)
-            for observation, row, (action, log_prob, value) in zip(group, rows, statistics.tolist(), strict=True):
-                potential = material_potential(observation) if reward.shaping else 0.0
-                decisions.append(Decision(row, int(action), log_prob, value, potential))
+            per_move = policy_rows(policy, torch.isfinite(logits))
+            elapsed_plies = batch.global_features[:, -1] * 128
+            phases = (None, elapsed_plies < 40, (elapsed_plies >= 40) & (elapsed_plies < 120), elapsed_plies >= 120)
+            for index, mask in enumerate(phases):
+                selected = per_move if mask is None else per_move.masked_fill(~mask[:, None], 0)
+                self.policy_statistics[index] += selected.sum(0)
+            statistics = torch.cat((torch.stack((actions.float(), policy.log_prob(slots),
+                                                  expected_outcome(wdl, reward.draw)), -1),
+                                    true_wdl.float().log_softmax(-1)), -1)
+            for observation, row, (action, log_prob, value, win, draw, loss) in zip(
+                group, rows, statistics.tolist(), strict=True,
+            ):
+                decisions.append(Decision(row, int(action), log_prob, value, material_potential(observation),
+                                          (win, draw, loss)))
         return decisions
 
     @torch.inference_mode()
@@ -275,6 +294,7 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
             started = time.monotonic()
             for episode, action in zip(active, actions, strict=True):
                 episode.game.step(action)
+                episode.plies += 1
             stats["rollout_seconds_move"] += time.monotonic() - started
             stats["plies"] += len(active)
             active = [episode for episode in active if episode.game.outcome is None]
@@ -286,12 +306,18 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
             result = episode.game.outcome
             lead = true_material_lead(episode.game.truth)  # Red's view, like the result.
             stats[("black_wins", "draws", "red_wins")[result + 1]] += 1
+            stats[f"length/{min(episode.plies, GAME_LENGTH_LIMIT)}"] += 1
             if not result:
                 stats["draw_lead_sum"] += abs(lead)
+                terminal_view = episode.game.observe()
+                stats["draw_at_no_capture_limit"] += terminal_view.no_capture_plies >= 80
+                stats["draw_at_repeated_position"] += terminal_view.position_occurrences >= 3
             for color, decisions in enumerate(episode.decisions):
                 actor_result, actor_lead = (result, lead) if color == 0 else (-result, -lead)
                 target = reward.target(actor_result, actor_lead)
                 samples.extend(episode_samples(decisions, target, args.gae_lambda, reward, result=actor_result))
+                if any(decision.potential >= 9 / FULL_MATERIAL for decision in decisions):
+                    stats[("material_lead_wins", "material_lead_draws", "material_lead_losses")[1 - actor_result]] += 1
             if episode.opponent is None:
                 stats["self_play_games"] += 1
             elif episode.search:
@@ -303,6 +329,9 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
                 learner_result = result if episode.learner_color == 0 else -result
                 scores[episode.opponent][1 - learner_result] += 1
         stats["learner_decisions"] = len(samples)
+        outcome_log_probs = []
+        outcome_classes = []
+        utility_estimates = []
         for sample in samples:
             utility = reward.utility(sample.target)
             stats["utility_sum"] += utility
@@ -310,6 +339,15 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
             residual = utility - sample.decision.value
             stats["residual_sum"] += residual
             stats["residual_squares"] += residual * residual
+            if sample.decision.outcome_log_probs is not None:
+                outcome_log_probs.append(sample.decision.outcome_log_probs)
+                outcome_classes.append(1 - sample.result)
+                utility_estimates.append(sample.decision.value)
+        if outcome_log_probs:
+            diagnostics = wdl_totals(np.asarray(outcome_log_probs), np.asarray(outcome_classes), np.asarray(utility_estimates))
+            stats.update((f"wdl/{field}", value) for field, value in zip(WDL_TOTALS, diagnostics, strict=True))
+        for phase, totals in zip(POLICY_PHASES, learner.policy_statistics.tolist(), strict=True):
+            stats.update((f"policy/{phase}/{field}", value) for field, value in zip(POLICY_TOTALS, totals, strict=True))
         stats["rollout_seconds_targets"] += time.monotonic() - started
         return samples, scores, [stats[name] for name in STATS]
     finally:
@@ -340,6 +378,8 @@ def optimize(network, optimizer, samples: list[Sample], args, runtime):
     metrics = np.zeros(6)
     optimized_samples = 0
     gradient_norm = 0.0
+    peak_grad_norm = 0.0
+    clipped_grad_steps = 0
     steps = 0
     stop = False
     for _ in range(args.epochs):
@@ -372,7 +412,10 @@ def optimize(network, optimizer, samples: list[Sample], args, runtime):
             optimizer.step()
             metrics += reported[:6]
             optimized_samples += global_count
-            gradient_norm += reported[6] / runtime.world_size
+            step_norm = reported[6] / runtime.world_size
+            gradient_norm += step_norm
+            peak_grad_norm = max(peak_grad_norm, step_norm)
+            clipped_grad_steps += step_norm > args.grad_norm
             steps += 1
             if args.target_kl and reported[3] / global_count > args.target_kl:
                 stop = True
@@ -382,7 +425,9 @@ def optimize(network, optimizer, samples: list[Sample], args, runtime):
     policy, value, entropy, kl, clipped, outcome = (metrics / optimized_samples).tolist()
     return dict(policy_loss=policy, value_loss=value, outcome_loss=outcome, entropy=entropy, kl=kl,
                 clip_fraction=clipped, rollout_pack_seconds=max(row[0] for row in rank_data),
-                grad_norm=gradient_norm / steps, optimizer_steps=steps, optimizer_samples=optimized_samples)
+                grad_norm=gradient_norm / steps, grad_norm_max=peak_grad_norm,
+                grad_clipped_fraction=clipped_grad_steps / steps,
+                optimizer_steps=steps, optimizer_samples=optimized_samples)
 
 
 def summarize(stats: dict, league: list[int]) -> dict:
@@ -429,6 +474,17 @@ def summarize_timings(durations, plies, decisions):
     )
 
 
+def summarize_games(stats):
+    histogram = np.asarray([stats[f"length/{plies}"] for plies in range(GAME_LENGTH_LIMIT + 1)])
+    cumulative = np.cumsum(histogram)
+    return {
+        **{name: int(stats[name]) for name in GAME_DIAGNOSTIC_COUNTS},
+        "p50_game_plies": int(np.searchsorted(cumulative, cumulative[-1] * 0.50)),
+        "p95_game_plies": int(np.searchsorted(cumulative, cumulative[-1] * 0.95)),
+        "p99_game_plies": int(np.searchsorted(cumulative, cumulative[-1] * 0.99)),
+    }
+
+
 def train(args):
     output = args.out.resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -447,6 +503,8 @@ def train(args):
                 raise FileNotFoundError(output / snapshot.filename)
         if checkpoint:
             config = ModelConfig(**checkpoint["model_config"])
+        elif args.reference_model:
+            config = ModelConfig.reference()
         else:
             config = ModelConfig.small() if args.smoke_model else ModelConfig()
         torch.manual_seed(args.seed)
@@ -519,6 +577,13 @@ def train(args):
                     iteration=iteration, **summarize(stats_by_name, league),
                     shaping=reward.shaping, draw_margin=reward.draw_margin, draw_reward=reward.draw,
                     reward_settings=reward_settings,
+                    game_diagnostics=summarize_games(stats_by_name),
+                    policy_diagnostics={phase: summarize_policy([stats_by_name[f"policy/{phase}/{field}"]
+                                                                  for field in POLICY_TOTALS])
+                                        for phase in POLICY_PHASES},
+                    rules_wdl_diagnostics=summarize_wdl([stats_by_name[f"wdl/{field}"] for field in WDL_TOTALS]),
+                    optimizer_sample_fraction=min(1., metrics.get("optimizer_samples", 0) /
+                                                  stats_by_name["learner_decisions"]),
                     checkpoint_seconds=checkpoint_seconds,
                     rollout_phase_mean_seconds={phase: stats_by_name[f"rollout_seconds_{phase}"] / runtime.world_size
                                                 for phase in ROLLOUT_PHASES},
@@ -551,7 +616,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--device", choices=("cpu", "cuda", "npu"), default="cpu")
-    for switch in ("bf16", "resume", "smoke-model", "prioritized"):
+    for switch in ("bf16", "resume", "smoke-model", "reference-model", "prioritized"):
         parser.add_argument(f"--{switch}", action="store_true")
     parser.add_argument("--active-games-per-rank", type=int,
                         help="refill active slots until the rank's fixed game quota has been admitted")
@@ -568,6 +633,8 @@ def main(argv=None):
     for switch in ("draw-reward", "shaping", "draw-margin"):
         parser.add_argument(f"--{switch}", type=float)
     args = parser.parse_args(argv)
+    if args.smoke_model and args.reference_model:
+        parser.error("Select at most one alternate model size")
     integer_settings = (args.iterations, args.games_per_rank, args.inference_batch, args.batch,
                         args.epochs, args.snapshot_every, args.pool_size, args.search_start,
                         args.search_candidates, args.search_worlds)

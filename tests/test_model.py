@@ -109,6 +109,12 @@ def test_full_model_parameter_budget():
     assert 100_000_000 <= sum(parameter.numel() for parameter in net.parameters()) <= 103_000_000
 
 
+def test_reference_model_parameter_budget():
+    with torch.device("meta"):
+        net = PolicyValueNet(ModelConfig.reference())
+    assert 25_000_000 <= sum(parameter.numel() for parameter in net.parameters()) <= 28_000_000
+
+
 def test_black_view_logits_map_back_to_physical_moves():
     red_move = SimpleNamespace(
         origin=4, destination=13, actor="red", revealed_mover=None,

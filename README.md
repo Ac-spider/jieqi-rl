@@ -82,6 +82,10 @@ python scripts/reward_ablation.py --out runs/ablation --device cuda --arms plain
 | `sampling_seconds` `iteration_seconds` | 采样耗时和整轮耗时 |
 | `rollout_phase_mean_seconds` `rollout_pack_seconds` | 每卡平均观察、策略、搜索、裁判和标签用时，以及最慢进程的 PPO 张量准备耗时 |
 | `outcome_loss` `checkpoint_seconds` | 真实赛果头的交叉熵和本轮存档耗时 |
+| `policy_diagnostics` | 全局及开局（0–39）、中局（40–119）、后期（120+ 半回合）的归一化策略熵、最大动作概率、低熵和近确定性比例。只有一个合法动作的局面单独统计。 |
+| `rules_wdl_diagnostics` | 采样时真实赛果头对实际终局的 NLL、Brier 分数、校准误差、高置信误判率，以及两种价值估计的差距。 |
+| `game_diagnostics` | 局长 P50/P95/P99、曾有可观测子力优势至少相当于一辆车后实际胜和负的次数，以及和棋结束时触及无吃子或重复局面边界的次数。两种边界信号可能重合。 |
+| `optimizer_sample_fraction` `grad_norm_max` `grad_clipped_fraction` | 实际使用的样本比例、裁剪前梯度范数峰值和触发梯度裁剪的比例。 |
 
 ## 昇腾八卡
 
@@ -92,6 +96,8 @@ torchrun --standalone --nproc-per-node=8 -m jieqi_rl.train --device npu --bf16 -
 ```
 
 `last.pt` 是可恢复的训练状态。使用同一运行目录与种子，加 `--resume`，把 `--iterations` 设置为想达到的总轮数。对弈搜索完成配对评估后，可以在恢复时启用 `--search-fraction 0.1`。模型与规则的 CPU 路径可本地验证，昇腾端的实测吞吐需要在目标设备上取得。
+
+`python scripts/monitor_training.py RUN_DIR --expected-iterations 100` 读取当前进程、指标和最近日志，输出健康状态及趋势。`--reference-model` 使用约 2,600 万参数的八层同构网络，可以在另一块设备上同步训练，随后冻结检查点作为固定对手。
 
 裁判调用大部分时间持有 GIL，线程池实测没有加速，所以对局在单线程里顺序推进，原来的 `--workers` 参数已去掉。
 

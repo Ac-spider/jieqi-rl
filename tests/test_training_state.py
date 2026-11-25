@@ -17,6 +17,8 @@ def test_collection_refills_short_games_and_uses_every_scheduled_result(monkeypa
         truth = "." * 90
         outcome = None
         turn = 0
+        no_capture_plies = 0
+        position_occurrences = 1
 
         def __init__(self, _seed):
             self.id = len(opened)
@@ -37,7 +39,7 @@ def test_collection_refills_short_games_and_uses_every_scheduled_result(monkeypa
 
     class FixtureActor:
         def __init__(self, *_args):
-            pass
+            self.policy_statistics = torch.zeros(len(training.POLICY_PHASES), len(training.POLICY_TOTALS))
 
         def sample(self, observations, _reward):
             batches.append([observation.id for observation in observations])

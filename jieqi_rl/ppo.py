@@ -17,6 +17,7 @@ class Decision:
     log_prob: float
     value: float  # Expected utility of the game under the network that acted.
     potential: float = 0.0  # Material potential of the observation that was acted on.
+    outcome_log_probs: tuple[float, float, float] | None = None
 
 
 @dataclass(slots=True)

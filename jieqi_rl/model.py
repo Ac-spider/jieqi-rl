@@ -64,6 +64,11 @@ class ModelConfig:
             history_layers=2, history_heads=2, history_tokens=8, action_width=16,
         )
 
+    @classmethod
+    def reference(cls) -> ModelConfig:
+        """A smaller policy with the same observation, action and WDL contracts."""
+        return cls(width=512, layers=8, heads=8, ffn_width=2048, history_width=128)
+
     def __post_init__(self) -> None:
         if any(getattr(self, field.name) <= 0 for field in fields(self)):
             raise ValueError("Model dimensions and layer counts must be positive")
