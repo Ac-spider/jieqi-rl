@@ -1,0 +1,134 @@
+"""Model tests for viewpoint, masking, history, and inference contracts."""
+
+from dataclasses import replace
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from jieqi_rl.model import (
+    ACTIONS,
+    FLIPPED_SQUARES,
+    HISTORY_LENGTH,
+    ModelConfig,
+    PolicyValueNet,
+    encode_batch,
+    evaluate_model,
+    expected_outcome,
+)
+
+
+def position(turn=0, history=()):
+    # A board with two legal actions of our chosen IDs. Legality is tested in the
+    # native referee tests. Here we test that the exact provided mask is obeyed.
+    board = list("." * 90)
+    board[0], board[19], board[76], board[89] = "R", "P", "k", "n"
+    legal_actions = (1, 19 * 90 + 28)
+    pools = (
+        SimpleNamespace(candidates=(1, 2, 2, 2, 2, 5), live_hidden_count=13, unknown_captured_count=1),
+        SimpleNamespace(candidates=(2, 1, 2, 2, 2, 5), live_hidden_count=14, unknown_captured_count=0),
+    )
+    if turn:
+        board = [board[square].swapcase() for square in FLIPPED_SQUARES]
+        legal_actions = tuple(
+            FLIPPED_SQUARES[action // 90] * 90 + FLIPPED_SQUARES[action % 90] for action in legal_actions
+        )
+        pools = pools[::-1]
+    return SimpleNamespace(
+        board="".join(board), turn=turn, legal_actions=legal_actions, history=history,
+        pools=pools, no_capture_plies=2, in_check=False, position_occurrences=1, viewer=turn,
+    )
+
+
+def test_model_rejects_other_players_observation_even_if_actions_are_legal():
+    from jieqi_rl.game import Game
+
+    with Game(42) as game, pytest.raises(ValueError, match="side-to-move"):
+        encode_batch([game.observe(viewer=1)])
+
+
+def test_full_model_parameter_budget():
+    with torch.device("meta"):
+        net = PolicyValueNet()
+    assert 100_000_000 <= sum(parameter.numel() for parameter in net.parameters()) <= 103_000_000
+
+
+def test_black_view_logits_map_back_to_physical_moves():
+    red_move = SimpleNamespace(
+        origin=4, destination=13, actor="red", revealed_mover=None,
+        captured=False, captured_was_hidden=False, captured_identity=None,
+    )
+    black_move = SimpleNamespace(
+        **(vars(red_move) | {"origin": 85, "destination": 76, "actor": "black"})
+    )
+    red, black = position(history=(red_move,)), position(turn=1, history=(black_move,))
+    batch = encode_batch([red, black])
+    torch.testing.assert_close(batch.board[0], batch.board[1])
+    torch.testing.assert_close(batch.global_features[0], batch.global_features[1])
+    torch.testing.assert_close(batch.history[0], batch.history[1])
+    net = PolicyValueNet(ModelConfig.small()).eval()
+    with torch.inference_mode():
+        policy, wdl = net(batch)
+    assert policy.shape == (2, ACTIONS)
+    assert wdl.shape == (2, 3)
+    assert torch.where(policy[0].isfinite())[0].tolist() == list(red.legal_actions)
+    assert set(torch.where(policy[1].isfinite())[0].tolist()) == set(black.legal_actions)
+    torch.testing.assert_close(policy[0, list(red.legal_actions)], policy[1, list(black.legal_actions)])
+    torch.testing.assert_close(wdl[0], wdl[1])
+
+
+def test_padding_does_not_affect_visible_history_and_masks_survive_amp():
+    move = SimpleNamespace(
+        origin=0, destination=9, actor="black", revealed_mover="P",
+        captured=True, captured_was_hidden=True, captured_identity=None,
+    )
+    obs = position(history=(move,))
+    batch = encode_batch([obs])
+    assert batch.history[0, -1].tolist() == [0, 9, 1, 6, 8, 1]
+    assert batch.history_valid[0].sum() == 1
+    assert batch.history.shape[1] == HISTORY_LENGTH
+    perturbed = batch.history.clone()
+    perturbed[0, 0, 0] = 42  # Same event contents, different padded site.
+    net = PolicyValueNet(ModelConfig.small())
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+        policy, wdl = net(batch)
+        alternate, alternate_wdl = net(replace(batch, history=perturbed))
+        distribution = torch.distributions.Categorical(logits=policy, validate_args=False)
+        loss = -distribution.log_prob(torch.tensor([obs.legal_actions[0]])).mean()
+        loss += -wdl.log_softmax(dim=-1)[0, 0] - distribution.entropy().mean() * 0.01
+    assert policy.dtype == wdl.dtype == torch.float32
+    assert torch.isfinite(loss)
+    torch.testing.assert_close(policy, alternate)
+    torch.testing.assert_close(wdl, alternate_wdl)
+    loss.backward()
+    assert all(torch.isfinite(parameter.grad).all() for parameter in net.parameters() if parameter.grad is not None)
+
+
+def test_legal_padding_and_eval_value_conversion():
+    first = position()
+    second = position()
+    second.legal_actions = (1729,)
+    net = PolicyValueNet(ModelConfig.small()).eval()
+    observations = [first, second]
+    batch = encode_batch(observations)
+    subset = batch.index_select(torch.tensor([1])).to("cpu")
+    assert subset.legal_actions[0].tolist() == [1729, ACTIONS]
+    with torch.inference_mode():
+        expected_logits, wdl = net(batch)
+    logits, values = evaluate_model(net, observations, "cpu")
+    assert np.flatnonzero(np.isfinite(logits[1])).tolist() == [1729]
+    assert np.isfinite(values).all()
+    np.testing.assert_allclose(logits, expected_logits.numpy())
+    np.testing.assert_allclose(values, expected_outcome(wdl).numpy())
+
+
+
+def test_training_and_collection_modes_output_match():
+    net = PolicyValueNet(ModelConfig.small())
+    batch = encode_batch([position()])
+    with torch.no_grad():
+        train_policy, train_value = net(batch)
+        eval_policy, eval_value = net.eval()(batch)
+    torch.testing.assert_close(train_policy, eval_policy)
+    torch.testing.assert_close(train_value, eval_value)

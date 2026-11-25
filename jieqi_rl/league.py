@@ -1,0 +1,31 @@
+"""Snapshot selection and results for the self-play league."""
+
+import random
+from dataclasses import dataclass
+
+
+@dataclass
+class Snapshot:
+    iteration: int
+    wins: int = 0
+    draws: int = 0
+    losses: int = 0
+
+    @property
+    def filename(self) -> str:
+        return f"snapshot-{self.iteration:06d}.pt"
+
+    @property
+    def priority(self) -> float:
+        # Bayesian smoothing before upweighting opponents the learner struggles against.
+        score = (self.wins + 0.5 * self.draws + 2) / (self.wins + self.draws + self.losses + 4)
+        return max(0.05, 1.0 - score)
+
+
+def choose_snapshots(pool: list[Snapshot], rng: random.Random, prioritized: bool) -> tuple[Snapshot, Snapshot]:
+    """Pick at most two models to load this round, one recent and one older."""
+    recent = pool[-3:]
+    older = pool[:-3] or recent
+    recent_weights = [item.priority for item in recent] if prioritized else None
+    older_weights = [item.priority for item in older] if prioritized else None
+    return rng.choices(recent, weights=recent_weights)[0], rng.choices(older, weights=older_weights)[0]

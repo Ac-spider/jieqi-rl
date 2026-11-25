@@ -1,0 +1,285 @@
+"""Fixed-deal referee and player-only observations for training and search."""
+
+from collections import Counter
+import ctypes as ct
+from dataclasses import dataclass, replace
+from functools import cache
+import os
+from pathlib import Path
+from random import Random
+import sys
+
+
+_ROOT = Path(__file__).resolve().parents[1]
+_SOURCE = Path(os.environ.get("JIEQI_REFEREE_ROOT", _ROOT / ".deps" / "jqe")).resolve()
+if not (_SOURCE / "jieqi" / "native.py").is_file():
+    raise ImportError("Run python scripts/bootstrap_referee.py to fetch the pinned Jieqi referee.")
+sys.path.insert(0, str(_SOURCE))
+from jieqi.native import GameStatus, NativeGame, NativeRules  # noqa: E402
+from jieqi.records import CaptureVisibility, ObservedMove, PoolKnowledge, RefereeRecord  # noqa: E402
+from jieqi.records import Observation as RefereeObservation  # noqa: E402
+from jieqi.setup import (  # noqa: E402
+    INVENTORY, POOL_KINDS, Color, Kind, Piece, Setup, coordinate,
+    dark_role as _dark_role, square, start_squares,
+)
+
+
+_COLORS = (Color.RED, Color.BLACK)
+_KIND_INDEX = {kind: index for index, kind in enumerate(POOL_KINDS)}
+_OUTCOMES = {
+    GameStatus.ONGOING: None,
+    GameStatus.DRAW: 0,
+    GameStatus.RED_LOSES: -1,
+    GameStatus.BLACK_LOSES: 1,
+}
+
+
+@cache
+def dark_role(index: int) -> Kind:
+    """Nominal first-move kind inferred from a dark piece's start square."""
+    return _dark_role(Color.RED if index < 45 else Color.BLACK, index)
+
+
+def action_token(action: int) -> str:
+    if type(action) is not int or not 0 <= action < 8100:
+        raise ValueError("expected a source/destination action in [0, 8100)")
+    origin, destination = divmod(action, 90)
+    return coordinate(origin) + coordinate(destination)
+
+
+def action_code(token: str) -> int:
+    if len(token) != 4:
+        raise ValueError("expected exactly four move coordinates")
+    return square(token[:2]) * 90 + square(token[2:])
+
+
+@dataclass(frozen=True, slots=True)
+class Observation:
+    """Observable history plus absolute-board coordinates and draw counters."""
+
+    turn: int
+    board: str
+    history: tuple[ObservedMove, ...]
+    pools: tuple[PoolKnowledge, PoolKnowledge]
+    no_capture_plies: int
+    legal_actions: tuple[int, ...]
+    in_check: bool = False
+    position_occurrences: int = 1
+    viewer: int | None = None
+
+    def protocol_moves(self, pad_reveals: bool = False) -> tuple[str, ...]:
+        tokens = []
+        for event in self.history:
+            token = event.protocol_token()
+            if pad_reveals and event.revealed_mover is not None and len(token) == 5:
+                token += "x"
+            tokens.append(token)
+        return tuple(tokens)
+
+    def pikafish_fen(self) -> str:
+        viewer = self.turn if self.viewer is None else self.viewer
+        upstream = RefereeObservation(
+            _COLORS[viewer], _COLORS[self.turn], self.board, self.pools,
+            self.history, self.no_capture_plies, CaptureVisibility.CAPTURER_ONLY,
+        )
+        return upstream.pikafish_fen()
+
+
+class _Rules(NativeRules):
+    def __init__(self, library_path: Path):
+        super().__init__(library_path)
+        try:
+            clone = self._lib.jrl_game_clone
+        except AttributeError as error:
+            raise RuntimeError("Rebuild the search-capable referee with scripts/bootstrap_referee.py.") from error
+        clone.argtypes = [ct.c_void_p, ct.POINTER(ct.c_void_p), ct.POINTER(ct.c_char), ct.c_size_t]
+        clone.restype = ct.c_int
+
+
+@cache
+def load_rules() -> NativeRules:
+    if sys.platform == "win32":
+        name = "jieqi_rules.dll"
+    elif sys.platform == "darwin":
+        name = "libjieqi_rules.dylib"
+    else:
+        name = "libjieqi_rules.so"
+    library = Path(os.environ.get("JIEQI_NATIVE_LIBRARY", _ROOT / ".deps" / "referee" / name))
+    if not library.is_file():
+        raise FileNotFoundError(f"Missing referee library {library}; run python scripts/bootstrap_referee.py.")
+    return _Rules(library)
+
+
+class _ForkableNativeGame(NativeGame):
+    def fork(self):
+        game = self.__class__.__new__(self.__class__)
+        game._rules, game._handle = self._rules, ct.c_void_p()
+        self._rules._call("jrl_game_clone", self._open(), ct.byref(game._handle))
+        return game
+
+
+class Game:
+    """The native referee owns legal moves and adjudication, including repetition."""
+
+    def __init__(self, seed: int, *, rules: NativeRules | None = None):
+        self._start(Setup.from_seed(seed), rules)
+
+    def _start(self, setup: Setup, rules: NativeRules | None = None) -> None:
+        self._rules = load_rules() if rules is None else rules
+        self._record = RefereeRecord.start(setup)
+        public_board = "".join(piece.code() if piece else "." for piece in setup.board)
+        self._native = _ForkableNativeGame(self._rules, public_board, Color.RED)
+        self._snapshot = self._native.snapshot()
+        self._occurrences = {(public_board, Color.RED): 1}
+        initial_pools = tuple(PoolKnowledge(color, INVENTORY, sum(INVENTORY), 0) for color in _COLORS)
+        self._pools = (initial_pools, initial_pools)
+        self._histories = ((), ())
+        self._observations = {}
+        self._legality = None
+
+    @property
+    def turn(self) -> int:
+        return int(self._snapshot.turn is Color.BLACK)
+
+    @property
+    def outcome(self) -> int | None:
+        """Completed result from the red player's perspective."""
+        return _OUTCOMES[self._snapshot.status]
+
+    def observe(self, viewer: int | None = None) -> Observation:
+        self._native._open()
+        viewer = self.turn if viewer is None else viewer
+        if type(viewer) is not int or viewer not in (0, 1):
+            raise ValueError("viewer must be 0 (red) or 1 (black)")
+        if viewer not in self._observations:
+            snapshot = self._snapshot
+            if self._legality is None:
+                legal = (
+                    tuple(map(action_code, self._rules.legal_moves(snapshot.board, snapshot.turn)))
+                    if self.outcome is None else ()
+                )
+                self._legality = legal, self._rules.in_check(snapshot.board, snapshot.turn)
+            legal, in_check = self._legality
+            self._observations[viewer] = Observation(
+                turn=self.turn, board=snapshot.board, history=self._histories[viewer], pools=self._pools[viewer],
+                no_capture_plies=snapshot.no_capture_plies, legal_actions=legal, in_check=in_check,
+                position_occurrences=self._occurrences[(snapshot.board, snapshot.turn)], viewer=viewer,
+            )
+        return self._observations[viewer]
+
+    def step(self, action: int) -> None:
+        if self.outcome is not None:
+            raise ValueError("cannot move after the game ends")
+        token = action_token(action)
+        candidate = self._record.record_unchecked_move(token)
+        event = candidate.history[-1]
+        views = tuple(event.for_player(color, candidate.visibility) for color in _COLORS)
+        pools = tuple(_advance_pools(old, view, self.turn) for old, view in zip(self._pools, views))
+        self._native.advance(token, event.revealed_mover)
+        try:
+            snapshot = self._native.snapshot()
+        except BaseException:
+            self.close()
+            raise
+        key = snapshot.board, snapshot.turn
+        self._occurrences[key] = self._occurrences.get(key, 0) + 1
+        self._record, self._snapshot = candidate, snapshot
+        self._pools = pools
+        self._histories = tuple(history + (view,) for history, view in zip(self._histories, views))
+        self._observations.clear()
+        self._legality = None
+
+    def fork(self):
+        """Fork a hypothetical world without replaying its public history."""
+        game = self.__class__.__new__(self.__class__)
+        game._native = self._native.fork()
+        game._rules, game._record, game._snapshot = self._rules, self._record, self._snapshot
+        game._pools, game._histories = self._pools, self._histories
+        game._occurrences = self._occurrences.copy()
+        game._observations = self._observations.copy()
+        game._legality = self._legality
+        return game
+
+    @classmethod
+    def from_observation(cls, obs: Observation, rng: Random):
+        """Sample all unknown initial squares, including privately captured ones."""
+        viewer = obs.turn if obs.viewer is None else obs.viewer
+        if viewer != obs.turn:
+            raise ValueError("search requires the side-to-move observation")
+        game = cls.__new__(cls)
+        game._start(_sample_setup(obs.history, rng))
+        try:
+            for event in obs.history:
+                game.step(event.origin * 90 + event.destination)
+            if game.observe() != replace(obs, viewer=viewer):
+                raise ValueError("the observation is inconsistent with its public and private history")
+        except BaseException:
+            game.close()
+            raise
+        return game
+
+    def close(self) -> None:
+        self._native.close()
+
+    def __enter__(self):
+        self._native._open()
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
+def _advance_pools(
+    pools: tuple[PoolKnowledge, PoolKnowledge], view: ObservedMove, actor: int
+) -> tuple[PoolKnowledge, PoolKnowledge]:
+    def remove_dark(pool: PoolKnowledge, identity: Kind | None) -> PoolKnowledge:
+        if identity is None:
+            return replace(pool, live_hidden_count=pool.live_hidden_count - 1,
+                           unknown_captured_count=pool.unknown_captured_count + 1)
+        counts = list(pool.candidates)
+        counts[_KIND_INDEX[identity]] -= 1
+        return replace(pool, candidates=tuple(counts), live_hidden_count=pool.live_hidden_count - 1)
+
+    updated = list(pools)
+    if view.revealed_mover is not None:
+        updated[actor] = remove_dark(pools[actor], view.revealed_mover)
+    if view.captured_was_hidden:
+        defender = 1 - actor
+        updated[defender] = remove_dark(pools[defender], view.captured_identity)
+    return updated[0], updated[1]
+
+
+def _sample_setup(history: tuple[ObservedMove, ...], rng: Random) -> Setup:
+    known: dict[int, Kind] = {}
+
+    def record_identity(index: int, identity: Kind) -> None:
+        if index in known:
+            raise ValueError("a starting square cannot reveal two hidden identities")
+        known[index] = identity
+
+    for event in history:
+        if event.revealed_mover is not None:
+            record_identity(event.origin, event.revealed_mover)
+        if event.captured_was_hidden and event.captured_identity is not None:
+            record_identity(event.destination, event.captured_identity)
+
+    pieces = [None] * 90
+    for color, king in ((Color.RED, 4), (Color.BLACK, 85)):
+        pieces[king] = Piece(color, Kind.KING, False)
+        starts = start_squares(color)
+        remaining = Counter(dict(zip(POOL_KINDS, INVENTORY)))
+        for index in starts:
+            if index in known:
+                identity = known.pop(index)
+                remaining[identity] -= 1
+                pieces[index] = Piece(color, identity, True)
+        if any(amount < 0 for amount in remaining.values()):
+            raise ValueError("observed hidden identities exceed the initial inventory")
+        unknown = list(remaining.elements())
+        rng.shuffle(unknown)
+        for index in starts:
+            if pieces[index] is None:
+                pieces[index] = Piece(color, unknown.pop(), True)
+    if known:
+        raise ValueError("a hidden identity was reported away from its starting square")
+    return Setup(tuple(pieces))

@@ -1,0 +1,5 @@
+{
+  "argv": ["../.deps/jqe/engine/build/jqe"],
+  "options": {"EvalFile": "../.deps/jqe/engine/nets/it014.jqn", "Threads": 1, "Hash": 64},
+  "pad_reveals": false
+}

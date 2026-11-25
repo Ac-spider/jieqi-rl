@@ -1,0 +1,5 @@
+{
+  "argv": ["../.deps/pikafish-jieqi-old/src/PikaJieQi"],
+  "options": {"Threads": 1, "Hash": 64},
+  "pad_reveals": true
+}
