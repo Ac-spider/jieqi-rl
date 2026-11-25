@@ -102,24 +102,14 @@ class Observation:
         return upstream.pikafish_fen()
 
 
-class _Rules(NativeRules):
-    def __init__(self, library_path: Path):
-        super().__init__(library_path)
-        try:
-            clone = self._lib.jrl_game_clone
-        except AttributeError as error:
-            raise RuntimeError("Rebuild the search-capable referee with scripts/bootstrap_referee.py.") from error
-        clone.argtypes = [ct.c_void_p, ct.POINTER(ct.c_void_p), ct.POINTER(ct.c_char), ct.c_size_t]
-        clone.restype = ct.c_int
-
-    def legal_actions(self, board: str, side: Color) -> tuple[int, ...]:
-        """Legal moves as action IDs, skipping the upstream coordinate-string round trip."""
-        output = (ct.c_uint16 * 8100)()
-        count = ct.c_size_t()
-        self._call("jq_legal_moves", *self._board_args(board, side), output, len(output), ct.byref(count))
-        if count.value > len(output):
-            raise RuntimeError("native move count exceeded output capacity")
-        return tuple(output[:count.value])
+def _legal_actions(rules: NativeRules, board: str, side: Color) -> tuple[int, ...]:
+    """Read ABI v4 move IDs directly, without round-tripping through coordinates."""
+    output = (ct.c_uint16 * 8100)()
+    count = ct.c_size_t()
+    rules._call("jq_legal_moves", *rules._board_args(board, side), output, len(output), ct.byref(count))
+    if count.value > len(output):
+        raise RuntimeError("native move count exceeded output capacity")
+    return tuple(output[:count.value])
 
 
 @cache
@@ -133,14 +123,37 @@ def load_rules() -> NativeRules:
     library = Path(os.environ.get("JIEQI_NATIVE_LIBRARY", _ROOT / ".deps" / "referee" / name))
     if not library.is_file():
         raise FileNotFoundError(f"Missing referee library {library}; run python scripts/bootstrap_referee.py.")
-    return _Rules(library)
+    return NativeRules(library)
 
 
 class _ForkableNativeGame(NativeGame):
-    def fork(self):
+    def __init__(self, rules: NativeRules, initial_board: str):
+        self._initial_board = initial_board
+        clone = getattr(rules._lib, "jrl_game_clone", None)
+        self._can_clone = clone is not None
+        if clone is not None:
+            clone.argtypes = [ct.c_void_p, ct.POINTER(ct.c_void_p), ct.POINTER(ct.c_char), ct.c_size_t]
+            clone.restype = ct.c_int
+        super().__init__(rules, initial_board, Color.RED)
+
+    def fork(self, history: tuple[ObservedMove, ...]):
+        source = self._open()
+        if not self._can_clone:
+            # An unextended upstream ABI can reconstruct the same public repetition ledger.
+            game = self.__class__(self._rules, self._initial_board)
+            try:
+                for move in history:
+                    token = coordinate(move.origin) + coordinate(move.destination)
+                    game.advance(token, move.revealed_mover)
+            except BaseException:
+                game.close()
+                raise
+            return game
+
         game = self.__class__.__new__(self.__class__)
         game._rules, game._handle = self._rules, ct.c_void_p()
-        self._rules._call("jrl_game_clone", self._open(), ct.byref(game._handle))
+        game._initial_board, game._can_clone = self._initial_board, self._can_clone
+        self._rules._call("jrl_game_clone", source, ct.byref(game._handle))
         return game
 
 
@@ -154,7 +167,7 @@ class Game:
         self._rules = load_rules() if rules is None else rules
         self._record = RefereeRecord.start(setup)
         public_board = "".join(piece.code() if piece else "." for piece in setup.board)
-        self._native = _ForkableNativeGame(self._rules, public_board, Color.RED)
+        self._native = _ForkableNativeGame(self._rules, public_board)
         self._snapshot = self._native.snapshot()
         self._occurrences = {(public_board, Color.RED): 1}
         initial_pools = tuple(PoolKnowledge(color, INVENTORY, sum(INVENTORY), 0) for color in _COLORS)
@@ -186,7 +199,7 @@ class Game:
         if viewer not in self._observations:
             snapshot = self._snapshot
             if self._legality is None:
-                legal = self._rules.legal_actions(snapshot.board, snapshot.turn) if self.outcome is None else ()
+                legal = _legal_actions(self._rules, snapshot.board, snapshot.turn) if self.outcome is None else ()
                 self._legality = legal, self._rules.in_check(snapshot.board, snapshot.turn)
             legal, in_check = self._legality
             self._observations[viewer] = Observation(
@@ -221,9 +234,9 @@ class Game:
         self._legality = None
 
     def fork(self):
-        """Fork a hypothetical world without replaying its public history."""
+        """Fork a hypothetical world, copying the public history with the project build."""
         game = self.__class__.__new__(self.__class__)
-        game._native = self._native.fork()
+        game._native = self._native.fork(self._histories[0])
         game._rules, game._record, game._snapshot = self._rules, self._record, self._snapshot
         game._pools, game._histories, game._packed = self._pools, self._histories, self._packed
         game._occurrences = self._occurrences.copy()
@@ -232,7 +245,7 @@ class Game:
         return game
 
     def redeal(self, rng: Random):
-        """Resample everything the side to move cannot know, without replaying the game.
+        """Resample everything the side to move cannot know.
 
         The result equals ``from_observation(self.observe(), rng)``. The public game is
         shared with a native fork. Only the hidden identities change: pieces that are
@@ -262,7 +275,7 @@ class Game:
             return (mine, other) if viewer == 0 else (other, mine)
 
         game = self.__class__.__new__(self.__class__)
-        game._native = self._native.fork()
+        game._native = self._native.fork(self._histories[0])
         game._rules, game._snapshot = self._rules, self._snapshot
         game._record = RefereeRecord(setup, tuple(board), tuple(truth), record.visibility, record.no_capture_plies)
         game._pools = per_viewer(self._pools[viewer], per_viewer(their_view, self._pools[opponent][opponent]))

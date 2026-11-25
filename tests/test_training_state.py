@@ -46,14 +46,24 @@ def test_league_training_runs_end_to_end_and_logs_every_iteration(tmp_path, caps
         "--seed", "3",
     ]
     training.main([*args, "--iterations", "1"])
-    training.main([*args, "--iterations", "3", "--resume"])
+    # Resume with no reward flags, inheriting every setting from the checkpoint.
+    training.main([
+        "--out", str(tmp_path), "--iterations", "3", "--resume", "--seed", "3",
+        "--games-per-rank", "3", "--batch", "128", "--epochs", "1", "--snapshot-every", "1",
+        "--search-start", "2", "--search-fraction", "0.34", "--recent-fraction", "0.33",
+        "--older-fraction", "0", "--search-candidates", "2", "--search-worlds", "2",
+    ])
     printed = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     logged = [json.loads(line) for line in (tmp_path / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
     assert printed == logged
     assert [entry["iteration"] for entry in logged] == [1, 2, 3]
     assert [entry["shaping"] for entry in logged] == pytest.approx([0.5, 0.25, 0.0])
     assert [entry["draw_margin"] for entry in logged] == pytest.approx([1.0, 0.5, 0.0])
+    expected_reward = dict(shaping=0.5, draw_margin=1.0, draw_reward=-0.05, material_iterations=2)
     for entry in logged:
+        assert entry["draw_reward"] == -0.05
+        assert entry["reward_settings"] == expected_reward
+        assert entry["optimizer_settings"]["nominal_global_batch"] == 128
         assert (entry["mean_draw_lead"] is None) == (entry["draws"] == 0)
         assert entry["games"] == 3 == entry["red_wins"] + entry["draws"] + entry["black_wins"]
         assert entry["games"] == (
@@ -61,10 +71,67 @@ def test_league_training_runs_end_to_end_and_logs_every_iteration(tmp_path, caps
         )
         assert entry["learner_decisions"] >= entry["plies"] / 2 - entry["games"]
         assert entry["optimizer_steps"] >= 1
-        for name in ("policy_loss", "value_loss", "entropy", "kl", "clip_fraction", "grad_norm", "mean_game_plies"):
+        assert entry["optimizer_samples"] >= entry["optimizer_steps"]
+        assert entry["sampling_seconds"] == entry["sampling_seconds_mean"] == entry["sampling_seconds_min"]
+        assert entry["iteration_seconds"] >= entry["sampling_seconds"] + entry["optimizer_seconds"]
+        assert entry["plies_per_second"] == pytest.approx(entry["plies"] / entry["iteration_seconds"])
+        for prefix in ("search", "historical"):
+            assert sum(entry[f"{prefix}_opponent_{result}"] for result in ("wins", "draws", "losses")) == (
+                entry[f"{prefix}_opponent_games"]
+            )
+        for name in ("policy_loss", "value_loss", "entropy", "kl", "clip_fraction", "grad_norm", "mean_game_plies",
+                     "value_residual_mean"):
             assert math.isfinite(entry[name])
     assert logged[0]["self_play_games"] == 3  # No snapshot exists before the first one is saved.
     assert sum(entry["historical_opponent_games"] + entry["search_opponent_games"] for entry in logged[1:]) > 0
     saved = torch.load(tmp_path / "last.pt", weights_only=True)
     assert saved["iteration"] == 3
     assert [entry["iteration"] for entry in saved["league"]] == [1, 2, 3]
+    assert saved["reward_settings"] == expected_reward
+
+
+def test_legacy_resume_uses_strict_reward_except_explicit_override(tmp_path, monkeypatch):
+    stats = dict.fromkeys(training.STATS, 0.0)
+    stats.update(learner_decisions=1, plies=1, red_wins=1, self_play_games=1, utility_sum=1, utility_squares=1)
+    observed_rewards = []
+
+    def collect(*args):
+        observed_rewards.append(args[-1])
+        return [], {}, list(stats.values())
+
+    monkeypatch.setattr(training, "collect", collect)
+    monkeypatch.setattr(training, "optimize", lambda *args: {})
+    args = ["--out", str(tmp_path), "--smoke-model"]
+    training.main([*args, "--iterations", "1"])
+    path = tmp_path / "last.pt"
+    state = torch.load(path, weights_only=True)
+    del state["reward_settings"]
+    torch.save(state, path)
+
+    training.main([*args, "--resume", "--iterations", "2", "--draw-reward", "-0.1"])
+    training.main([*args, "--resume", "--iterations", "3", "--draw-reward", "0", "--shaping", "0.5"])
+    assert observed_rewards[1:] == [
+        training.RewardConfig(draw=-0.1),
+        training.RewardConfig(shaping=0.5),
+    ]
+    saved = torch.load(path, weights_only=True)
+    assert saved["reward_settings"] == dict(shaping=0.5, draw_margin=0, draw_reward=0, material_iterations=0)
+
+
+def test_timing_rates_use_slowest_rank_for_each_phase():
+    summary = training.summarize_timings([(2.0, 5.0, 8.0), (4.0, 3.0, 10.0)], 240, 120)
+    assert summary == dict(
+        sampling_seconds=4.0, sampling_seconds_min=2.0, sampling_seconds_mean=3.0, optimizer_seconds=5.0,
+        iteration_seconds=10.0, sampling_plies_per_second=60.0, sampling_learner_decisions_per_second=30.0,
+        plies_per_second=24.0, learner_decisions_per_second=12.0,
+    )
+
+
+def test_explained_variance_removes_mean_residual():
+    stats = dict.fromkeys(training.STATS, 0.0)
+    # Outcomes are -1 and +1, and both predictions underestimate the outcome by 0.5.
+    stats.update(learner_decisions=2, plies=2, red_wins=1, utility_squares=2.0,
+                 residual_sum=1.0, residual_squares=0.5)
+    summary = training.summarize(stats, [0, 0, 0])
+    assert summary["value_explained_variance"] == pytest.approx(1.0)
+    assert summary["value_residual_mean"] == pytest.approx(0.5)

@@ -26,8 +26,11 @@ from .search import Search
 STATS = (
     "learner_decisions", "plies", "red_wins", "draws", "black_wins",
     "self_play_games", "historical_opponent_games", "search_opponent_games",
-    "utility_sum", "utility_squares", "residual_squares", "draw_lead_sum",
+    "search_opponent_wins", "search_opponent_draws", "search_opponent_losses",
+    "utility_sum", "utility_squares", "residual_sum", "residual_squares", "draw_lead_sum",
 )
+DEFAULT_REWARD_SETTINGS = dict(shaping=1.0, draw_margin=1.0, draw_reward=0.0, material_iterations=100)
+STRICT_REWARD_SETTINGS = dict(shaping=0.0, draw_margin=0.0, draw_reward=0.0, material_iterations=0)
 
 
 @dataclass(frozen=True)
@@ -44,6 +47,15 @@ class Runtime:
         if self.world_size > 1:
             dist.all_reduce(tensor)
         return tensor
+
+    def gather_timings(self, sampling, optimization, iteration):
+        durations = [sampling, optimization, iteration]
+        if self.world_size == 1:
+            return [durations]
+        local = torch.tensor(durations, dtype=torch.float32, device=self.device)
+        gathered = [torch.empty_like(local) for _ in range(self.world_size)]
+        dist.all_gather(gathered, local)
+        return torch.stack(gathered).tolist()
 
 
 def init_runtime(kind: str, bf16: bool) -> Runtime:
@@ -81,10 +93,21 @@ def atomic_save(payload, path: Path):
     temporary.replace(path)
 
 
-def save_training_state(path, model, optimizer, iteration, pool, seed):
+def resolve_reward_settings(args, checkpoint):
+    if checkpoint is None:
+        inherited = DEFAULT_REWARD_SETTINGS
+    else:
+        inherited = STRICT_REWARD_SETTINGS | checkpoint.get("reward_settings", {})
+    return {
+        name: inherited[name] if getattr(args, name) is None else getattr(args, name)
+        for name in DEFAULT_REWARD_SETTINGS
+    }
+
+
+def save_training_state(path, model, optimizer, iteration, pool, seed, reward_settings):
     atomic_save(dict(
         model_config=asdict(model.config), model=model.state_dict(), optimizer=optimizer.state_dict(),
-        iteration=iteration, league=[asdict(item) for item in pool], seed=seed,
+        iteration=iteration, league=[asdict(item) for item in pool], seed=seed, reward_settings=reward_settings,
     ), path)
 
 
@@ -220,6 +243,8 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
                 stats["self_play_games"] += 1
             elif episode.search:
                 stats["search_opponent_games"] += 1
+                learner_result = result if episode.learner_color == 0 else -result
+                stats[("search_opponent_wins", "search_opponent_draws", "search_opponent_losses")[1 - learner_result]] += 1
             else:
                 stats["historical_opponent_games"] += 1
                 learner_result = result if episode.learner_color == 0 else -result
@@ -229,7 +254,9 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
             utility = reward.utility(sample.target)
             stats["utility_sum"] += utility
             stats["utility_squares"] += utility * utility
-            stats["residual_squares"] += (utility - sample.decision.value) ** 2
+            residual = utility - sample.decision.value
+            stats["residual_sum"] += residual
+            stats["residual_squares"] += residual * residual
         return samples, scores, [stats[name] for name in STATS]
     finally:
         for episode in episodes:
@@ -299,7 +326,7 @@ def optimize(network, optimizer, samples: list[Sample], args, runtime):
             break
     policy, value, entropy, kl, clipped = (metrics[:5] / metrics[5]).tolist()
     return dict(policy_loss=policy, value_loss=value, entropy=entropy, kl=kl, clip_fraction=clipped,
-                grad_norm=gradient_norm / steps, optimizer_steps=steps)
+                grad_norm=gradient_norm / steps, optimizer_steps=steps, optimizer_samples=int(metrics[5].item()))
 
 
 def summarize(stats: dict, league: list[int]) -> dict:
@@ -308,18 +335,42 @@ def summarize(stats: dict, league: list[int]) -> dict:
     games = stats["red_wins"] + stats["draws"] + stats["black_wins"]
     mean = stats["utility_sum"] / count
     variance = stats["utility_squares"] / count - mean * mean
+    residual_mean = stats["residual_sum"] / count
+    residual_variance = max(0.0, stats["residual_squares"] / count - residual_mean * residual_mean)
     league_games = sum(league)
-    summary = {name: int(stats[name]) for name in STATS[:8]}
+    summary = {name: int(stats[name]) for name in STATS[:11]}
+    search_games = summary["search_opponent_games"]
     summary.update(
         games=int(games), mean_game_plies=stats["plies"] / games,
         # How lopsided drawn games were: the mean true material lead, in soldiers, when they ended.
         mean_draw_lead=stats["draw_lead_sum"] / stats["draws"] if stats["draws"] else None,
         # Share of the outcome variance the value head already accounted for when it acted.
-        value_explained_variance=1 - stats["residual_squares"] / count / variance if variance > 1e-8 else None,
+        value_explained_variance=1 - residual_variance / variance if variance > 1e-8 else None,
+        value_residual_mean=residual_mean,
         # The learner's score against frozen snapshots this iteration, excluding search opponents.
         league_score=(league[0] + 0.5 * league[1]) / league_games if league_games else None,
+        historical_opponent_wins=league[0], historical_opponent_draws=league[1], historical_opponent_losses=league[2],
+        search_opponent_score=(summary["search_opponent_wins"] + 0.5 * summary["search_opponent_draws"]) / search_games
+        if search_games else None,
     )
     return summary
+
+
+def summarize_timings(durations, plies, decisions):
+    sampling, optimization, iteration = zip(*durations, strict=True)
+    slowest_sampling = max(sampling)
+    slowest_iteration = max(iteration)
+    return dict(
+        sampling_seconds=slowest_sampling,
+        sampling_seconds_min=min(sampling),
+        sampling_seconds_mean=sum(sampling) / len(sampling),
+        optimizer_seconds=max(optimization),
+        iteration_seconds=slowest_iteration,
+        sampling_plies_per_second=plies / slowest_sampling,
+        sampling_learner_decisions_per_second=decisions / slowest_sampling,
+        plies_per_second=plies / slowest_iteration,
+        learner_decisions_per_second=decisions / slowest_iteration,
+    )
 
 
 def train(args):
@@ -333,6 +384,7 @@ def train(args):
         checkpoint = torch.load(last, map_location="cpu", weights_only=True) if args.resume else None
         if checkpoint and checkpoint["seed"] != args.seed:
             raise ValueError("Use the same --seed when resuming")
+        reward_settings = resolve_reward_settings(args, checkpoint)
         pool = [Snapshot(**item) for item in checkpoint["league"]] if checkpoint else []
         for snapshot in pool:
             if not (output / snapshot.filename).is_file():
@@ -360,16 +412,16 @@ def train(args):
             del checkpoint
         elif runtime.rank == 0:
             # Commit an authoritative starting state before creating any league snapshots.
-            save_training_state(last, model, optimizer, 0, [], args.seed)
+            save_training_state(last, model, optimizer, 0, [], args.seed, reward_settings)
         if runtime.world_size > 1:
             dist.barrier()
         for iteration in range(first, args.iterations + 1):
             started = time.monotonic()
             torch.manual_seed(random.Random(f"torch/{args.seed}/{iteration}/{runtime.rank}").getrandbits(63))
             reward = RewardConfig(
-                args.draw_reward,
-                annealed(args.shaping, iteration, args.material_iterations),
-                annealed(args.draw_margin, iteration, args.material_iterations),
+                reward_settings["draw_reward"],
+                annealed(reward_settings["shaping"], iteration, reward_settings["material_iterations"]),
+                annealed(reward_settings["draw_margin"], iteration, reward_settings["material_iterations"]),
             )
             samples, scores, stats = collect(model, config, pool, output, args, runtime, iteration, reward)
             sampled = time.monotonic()
@@ -380,18 +432,30 @@ def train(args):
                 for item, results in zip(pool, runtime.sum(table).tolist(), strict=True):
                     item.record(*results)
                     league = [total + result for total, result in zip(league, results)]
+            optimization_started = time.monotonic()
             metrics = optimize(network, optimizer, samples, args, runtime)
+            optimization_seconds = time.monotonic() - optimization_started
             if iteration % args.snapshot_every == 0:
                 pool.append(Snapshot(iteration))
                 pool = pool[-args.pool_size:]
                 if runtime.rank == 0:
                     atomic_save(dict(model_config=asdict(config), model=model.state_dict()), output / pool[-1].filename)
             if runtime.rank == 0:
-                save_training_state(last, model, optimizer, iteration, pool, args.seed)
+                save_training_state(last, model, optimizer, iteration, pool, args.seed, reward_settings)
+            durations = runtime.gather_timings(sampled - started, optimization_seconds, time.monotonic() - started)
+            if runtime.rank == 0:
+                stats_by_name = dict(zip(STATS, stats, strict=True))
                 line = json.dumps(dict(
-                    iteration=iteration, **summarize(dict(zip(STATS, stats)), league),
-                    shaping=reward.shaping, draw_margin=reward.draw_margin, sampling_seconds=sampled - started,
-                    iteration_seconds=time.monotonic() - started, **metrics,
+                    iteration=iteration, **summarize(stats_by_name, league),
+                    shaping=reward.shaping, draw_margin=reward.draw_margin, draw_reward=reward.draw,
+                    reward_settings=reward_settings,
+                    optimizer_settings=dict(
+                        lr=args.lr, batch_per_rank=args.batch, nominal_global_batch=args.batch * runtime.world_size,
+                        epochs=args.epochs, clip=args.clip, target_kl=args.target_kl, grad_norm=args.grad_norm,
+                        entropy=args.entropy, value_weight=args.value_weight, gae_lambda=args.gae_lambda,
+                    ),
+                    **summarize_timings(durations, stats_by_name["plies"], stats_by_name["learner_decisions"]),
+                    **metrics,
                 ))
                 with open(output / "metrics.jsonl", "a", encoding="utf-8") as log:
                     log.write(line + "\n")
@@ -411,13 +475,15 @@ def main(argv=None):
         parser.add_argument(f"--{switch}", action="store_true")
     for name, default in dict(iterations=100, seed=0, games_per_rank=64, inference_batch=64,
                               batch=64, epochs=3, snapshot_every=10, pool_size=16, search_start=21,
-                              search_candidates=4, search_worlds=8, search_depth=1,
-                              material_iterations=100).items():
+                              search_candidates=4, search_worlds=8, search_depth=1).items():
         parser.add_argument(f"--{name.replace('_', '-')}", type=int, default=default)
     for name, default in dict(lr=1e-4, clip=0.2, gae_lambda=0.98, entropy=0.01, value_weight=0.5,
                               grad_norm=1.0, target_kl=0.03, recent_fraction=0.3, older_fraction=0.1,
-                              search_fraction=0.1, draw_reward=0.0, shaping=1.0, draw_margin=1.0).items():
+                              search_fraction=0.1).items():
         parser.add_argument(f"--{name.replace('_', '-')}", type=float, default=default)
+    parser.add_argument("--material-iterations", type=int)
+    for switch in ("draw-reward", "shaping", "draw-margin"):
+        parser.add_argument(f"--{switch}", type=float)
     args = parser.parse_args(argv)
     integer_settings = (args.iterations, args.games_per_rank, args.inference_batch, args.batch,
                         args.epochs, args.snapshot_every, args.pool_size, args.search_start,
@@ -430,8 +496,9 @@ def main(argv=None):
     if not (args.lr > 0 and 0 < args.clip < 1 and 0 <= args.gae_lambda <= 1 and args.grad_norm > 0
             and args.target_kl >= 0 and args.entropy >= 0 and args.value_weight >= 0):
         parser.error("Invalid PPO hyperparameters")
-    if not (-1 <= args.draw_reward <= 1 and args.shaping >= 0 and 0 <= args.draw_margin <= 1
-            and args.material_iterations >= 0):
+    reward = resolve_reward_settings(args, checkpoint=None)
+    if not (-1 <= reward["draw_reward"] <= 1 and reward["shaping"] >= 0 and 0 <= reward["draw_margin"] <= 1
+            and reward["material_iterations"] >= 0):
         parser.error("The draw reward must lie in [-1, 1], the draw margin in [0, 1]; "
                      "shaping weight and material iterations must be nonnegative")
     train(args)

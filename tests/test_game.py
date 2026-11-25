@@ -4,6 +4,7 @@ from random import Random
 import unittest
 
 from jieqi_rl.game import Game, action_code, load_rules, pack_event
+from jieqi.native import NativeRules
 from jieqi.setup import Color
 
 
@@ -24,6 +25,18 @@ class GameTest(unittest.TestCase):
             self.assertEqual(observation.pikafish_fen(),
                              "xxxxkxxxx/9/1x5x1/x1x1x1x1x/9/9/X1X1X1X1X/1X5X1/9/XXXXKXXXX"
                              " w R2A2C2P5N2B2r2a2c2p5n2b2 0 1")
+
+    def test_explicit_upstream_rules_match_the_default_game(self):
+        rules = NativeRules(load_rules().library_path)
+        with Game(127) as default, Game(127, rules=rules) as injected:
+            self.assertEqual(injected.observe(), default.observe())
+            move = action_code("b2b9")
+            default.step(move)
+            injected.step(move)
+            self.assertEqual(injected.observe(), default.observe())
+            with injected.fork() as fork, injected.redeal(Random(44)) as sampled:
+                self.assertEqual(fork.observe(), default.observe())
+                self.assertEqual(sampled.observe(), default.observe())
 
     def test_dark_on_dark_capture_has_one_public_reveal_and_one_private_identity(self):
         with Game(127) as game:

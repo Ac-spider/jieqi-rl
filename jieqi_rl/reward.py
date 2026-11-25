@@ -8,21 +8,23 @@ informative. Both are meant for early training and are annealed to zero.
 supplies the policy targets. Its successor KataGo also lets the margin count, so
 that equal outcomes are not all the same. Here a drawn game is scored by the true
 material left on the board: with margin weight ``k`` and a lead of ``s`` (a full
-``DECISIVE_LEAD`` counts as one), the value head's target becomes ``k * s`` of a
-win and ``1 - k * |s|`` of a draw. Real wins and losses are untouched and still
-worth more than any draw, and the two players' targets mirror each other, so the
-game stays zero-sum. This does change what the learner plays for.
+``DECISIVE_LEAD`` counts as one), the value head assigns ``k * |s|`` to a win
+or loss according to the sign of the lead and ``1 - k * |s|`` to a draw. Real
+wins and losses are untouched. With ``k < 1`` and draw utility strictly between
+-1 and +1, graded draws also stay strictly between -1 and +1. The targets
+mirror each other, yielding zero-sum utility when the draw utility is zero.
+Grading changes what the learner plays for.
 
 **Potential shaping.** With potential P(o) of the mover's own observation, the
 reward between two consecutive decisions of one player is
 ``weight * (P(next) - P(now))`` and the last decision also receives the terminal
-utility. These terms telescope, so one player's shaped return for a whole game is
-``utility - weight * P(first observation)``. The subtracted term does not depend
-on anything that player does, so shaping changes how fast credit reaches a move
-and never which policy is better. Equivalently, ``weight * P`` is added to the
-value baseline that advantage estimation bootstraps from. That is exact for a GAE
-lambda of one. A lambda below one trusts the baseline, which rates material above
-what the outcome alone justifies while the weight is positive.
+utility, with zero terminal potential. A player's full return is then
+``utility - weight * P(first observation)``. The first observation precedes
+that player's actions, so this offset preserves the expected full-return
+objective. The implementation equivalently adds ``weight * P`` to the value
+baseline used by GAE. At lambda one the advantage is the terminal utility
+minus this baseline. At lower lambda the estimator gives weight to intermediate
+potential changes and can bias the policy update.
 """
 
 from __future__ import annotations

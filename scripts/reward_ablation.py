@@ -2,7 +2,8 @@
 
 Arms: ``plain`` uses only win, draw and loss. ``shaped`` adds potential shaping,
 ``graded`` grades draws by material, and ``both`` does both. Runs are sequential,
-one process at a time, and anything already on disk is reused:
+one process at a time. Completed results and checkpoints can be reused when the
+output directory was created for exactly the same experiment settings:
 
     python scripts/reward_ablation.py --out runs/ablation --device cuda
 """
@@ -14,11 +15,38 @@ import subprocess
 import sys
 
 ARMS = {
-    "plain": [],
-    "shaped": ["--shaping", "1"],
-    "graded": ["--draw-margin", "1"],
-    "both": ["--shaping", "1", "--draw-margin", "1"],
+    "plain": (0, 0),
+    "shaped": (1, 0),
+    "graded": (0, 1),
+    "both": (1, 1),
 }
+
+
+def prepare_output(args: argparse.Namespace, training_flags: list[str]) -> Path:
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    config = out / "experiment.json"
+    settings = {key: value for key, value in vars(args).items() if key not in {"out", "train_only"}}
+    settings["reward_arms"] = {arm: list(ARMS[arm]) for arm in args.arms}
+    settings["training_flags"] = training_flags
+    if config.exists():
+        if json.loads(config.read_text(encoding="utf-8")) != settings:
+            raise SystemExit(f"Experiment settings differ in {config}. Use a fresh --out directory.")
+    elif any(out.iterdir()):
+        raise SystemExit(f"Existing results in {out} have no experiment settings. Use a fresh --out directory.")
+    else:
+        config.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+    return out
+
+
+def load_summary(report: Path, pairs: int) -> dict | None:
+    if not report.exists():
+        return None
+    try:
+        summary = json.loads(report.read_text(encoding="utf-8"))["summary"]
+    except (json.JSONDecodeError, KeyError):
+        return None
+    return summary if summary["scheduled_pairs"] == summary["completed_pairs"] == pairs else None
 
 
 def main() -> None:
@@ -34,20 +62,22 @@ def main() -> None:
     parser.add_argument("--full-model", action="store_true", help="use the full network instead of the smoke model")
     parser.add_argument("--train-only", action="store_true", help="stop after training, without playing matches")
     args = parser.parse_args()
-    out = args.out.resolve()
-    out.mkdir(parents=True, exist_ok=True)
-
     common = [
         "--device", args.device, "--iterations", str(args.iterations), "--games-per-rank", str(args.games),
         "--batch", "256", "--epochs", "3", "--lr", "3e-4", "--search-fraction", "0",
-        "--material-iterations", str(args.material_iterations),
+        "--material-iterations", str(args.material_iterations), "--draw-reward", "0",
     ]
     if not args.full_model:
         common.append("--smoke-model")
+    out = prepare_output(args, common)
     for seed in args.seeds:
         for arm in args.arms:
             run = out / f"{arm}-s{seed}"
-            command = [sys.executable, "-m", "jieqi_rl.train", "--out", str(run), "--seed", str(seed), *common, *ARMS[arm]]
+            shaping, margin = ARMS[arm]
+            command = [
+                sys.executable, "-m", "jieqi_rl.train", "--out", str(run), "--seed", str(seed), *common,
+                "--shaping", str(shaping), "--draw-margin", str(margin),
+            ]
             if (run / "last.pt").exists():
                 command.append("--resume")
             subprocess.run(command, stdout=subprocess.DEVNULL, check=True)
@@ -68,13 +98,16 @@ def main() -> None:
     results = {}
     for name, a, b, seed in matches:
         report = out / (name.replace(" ", "-") + ".json")
-        if not report.exists():
+        summary = load_summary(report, args.pairs)
+        if summary is None:
             subprocess.run(
                 [sys.executable, "-m", "jieqi_rl.evaluation", "--a", a, "--b", b, "--pairs", str(args.pairs),
                  "--seed", str(seed), "--movetime-ms", "5000", "--device", args.device, "--out", str(report)],
-                stdout=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, check=True,
             )
-        summary = json.loads(report.read_text(encoding="utf-8"))["summary"]
+            summary = load_summary(report, args.pairs)
+            if summary is None:
+                raise RuntimeError(f"Evaluation did not complete {args.pairs} pairs: {report}")
         results[name] = summary
         wdl = summary["wdl_a"]
         print(f"{name:28s} {wdl['wins']:3d}W {wdl['draws']:3d}D {wdl['losses']:3d}L  "
