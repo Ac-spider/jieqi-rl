@@ -231,6 +231,9 @@ def _check_identity(job: dict, known: dict) -> dict:
     return job
 
 
+OPTIMIZER_FLAGS = ("lr", "lr_warmup_steps", "az_replay_iterations")
+
+
 def candidate_command(args, candidate: dict) -> str:
     ranks = candidate["nodes"] * FULL_NODE_GPUS
     az = getattr(args, "algorithm", "ppo") == "alphazero"
@@ -260,6 +263,11 @@ def candidate_command(args, candidate: dict) -> str:
             training.append("--critic-aux")
         if getattr(args, "search_cpu_workers", 1) > 1:
             training.extend(("--search-cpu-workers", str(args.search_cpu_workers)))
+        # A handoff must keep the learner's optimizer settings; the launcher default is a PPO-era rate.
+        for name in OPTIMIZER_FLAGS:
+            value = getattr(args, name, None)
+            if value is not None:
+                training.extend((f"--{name.replace('_', '-')}", str(value)))
         if getattr(args, "az_upgrade", False):
             training.append("--az-upgrade")
             for name in ("az_max_simulations", "az_reanalysis_candidates", "az_reanalysis_simulations"):
@@ -465,6 +473,9 @@ def main(argv=None):
     parser.add_argument("--az-active-games-per-rank", type=int)
     parser.add_argument("--az-inference-batch", type=int)
     parser.add_argument("--search-cpu-workers", type=int, default=1)
+    parser.add_argument("--lr", type=float, help="learner rate for handoffs, otherwise the launcher default")
+    parser.add_argument("--lr-warmup-steps", type=int)
+    parser.add_argument("--az-replay-iterations", type=int)
     parser.add_argument("--use-actor-shards", action="store_true")
     parser.add_argument("--az-upgrade", action="store_true")
     parser.add_argument("--critic-aux", action="store_true")
@@ -498,6 +509,7 @@ def main(argv=None):
         identity.update(concurrency)
         if args.search_cpu_workers > 1:
             identity["search_cpu_workers"] = args.search_cpu_workers
+        identity.update({name: getattr(args, name) for name in OPTIMIZER_FLAGS if getattr(args, name) is not None})
         if args.az_root_selection == "gumbel":
             identity.update(az_root_selection=args.az_root_selection, az_gumbel_candidates=args.az_gumbel_candidates,
                             az_gumbel_c_scale=args.az_gumbel_c_scale)

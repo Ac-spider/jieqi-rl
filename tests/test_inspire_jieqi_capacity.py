@@ -268,3 +268,17 @@ def test_extended_collection_width_preserves_optimizer_batch_during_migration(wa
     command = capacity.candidate_command(watcher.args, dict(nodes=2, gate="/inspire/test/gate", expires=1500))
     assert "--global-games 4096 --global-batch 1024" in command
     assert "--active-games-per-rank 256 --inference-batch 512" in command
+
+
+def test_handoff_keeps_the_learner_rate_ramp_and_replay_window(watch):
+    watcher, _, _ = watch
+    vars(watcher.args).update(
+        algorithm="alphazero", az_root_selection="gumbel", az_simulations=48, az_gumbel_candidates=8,
+        az_gumbel_c_scale=0.25, global_games=5120, search_cpu_workers=8,
+        lr=5e-5, lr_warmup_steps=500, az_replay_iterations=4,
+    )
+    command = capacity.candidate_command(watcher.args, dict(nodes=2, gate="/inspire/test/gate", expires=1500))
+    assert "--search-cpu-workers 8 --lr 5e-05 --lr-warmup-steps 500 --az-replay-iterations 4" in command
+    vars(watcher.args).update(lr=None, lr_warmup_steps=None, az_replay_iterations=None)
+    command = capacity.candidate_command(watcher.args, dict(nodes=2, gate="/inspire/test/gate", expires=1500))
+    assert "--lr" not in command and "--az-replay-iterations" not in command
