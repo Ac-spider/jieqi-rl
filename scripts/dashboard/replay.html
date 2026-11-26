@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>棋谱回放 · 揭棋训练监控</title>
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/replay.css">
+  <script src="/replay.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#replay-main">跳到棋谱回放</a>
+  <main class="dashboard replay-page" id="replay-main">
+    <header class="masthead replay-masthead">
+      <div class="title-block">
+        <h1>棋谱回放</h1>
+        <div class="replay-run">
+          <span class="run-label" id="replay-snapshot">等待评测记录</span>
+          <span class="replay-model" id="replay-model"></span>
+        </div>
+      </div>
+      <a class="replay-home" href="/">返回训练监控</a>
+    </header>
+
+    <section class="replay-selectors" aria-label="选择对局">
+      <label>
+        <span>评测记录</span>
+        <select id="replay-match" disabled>
+          <option value="">等待评测记录</option>
+        </select>
+      </label>
+      <label>
+        <span>对局</span>
+        <select id="replay-game" disabled>
+          <option value="">等待对局</option>
+        </select>
+      </label>
+      <label>
+        <span>可见视角</span>
+        <select id="replay-view" disabled>
+          <option value="a">模型视角</option>
+          <option value="b">引擎视角</option>
+        </select>
+      </label>
+    </section>
+    <p id="replay-status" class="replay-status small muted" role="status">正在读取棋谱</p>
+
+    <div class="replay-layout">
+      <section class="replay-stage" aria-labelledby="replay-board-heading">
+        <div class="replay-board-header">
+          <h2 id="replay-board-heading">棋盘</h2>
+          <span class="replay-result" id="replay-result">—</span>
+        </div>
+        <div class="replay-board-area">
+          <div class="board-shell">
+            <svg class="board-lines" viewBox="0 0 900 1000" aria-hidden="true" focusable="false">
+              <defs>
+                <path id="board-cross-left" d="M-25-10h15v-15m-15 35h15v15"/>
+                <path id="board-cross-right" d="M25-10H10v-15m15 35H10v15"/>
+                <g id="board-cross">
+                  <use href="#board-cross-left"/>
+                  <use href="#board-cross-right"/>
+                </g>
+              </defs>
+              <g class="board-ink">
+                <path class="board-frame" d="M43 43H857V957H43z"/>
+                <path d="M50 50H850V950H50zM50 150H850M50 250H850M50 350H850M50 450H850M50 550H850M50 650H850M50 750H850M50 850H850"/>
+                <path d="M150 50V450m0 100V950M250 50V450m0 100V950M350 50V450m0 100V950M450 50V450m0 100V950M550 50V450m0 100V950M650 50V450m0 100V950M750 50V450m0 100V950"/>
+                <path d="M350 50l200 200m0-200L350 250m0 500l200 200m0-200L350 950"/>
+                <use href="#board-cross" x="150" y="250"/>
+                <use href="#board-cross" x="750" y="250"/>
+                <use href="#board-cross-right" x="50" y="350"/>
+                <use href="#board-cross" x="250" y="350"/>
+                <use href="#board-cross" x="450" y="350"/>
+                <use href="#board-cross" x="650" y="350"/>
+                <use href="#board-cross-left" x="850" y="350"/>
+                <use href="#board-cross-right" x="50" y="650"/>
+                <use href="#board-cross" x="250" y="650"/>
+                <use href="#board-cross" x="450" y="650"/>
+                <use href="#board-cross" x="650" y="650"/>
+                <use href="#board-cross-left" x="850" y="650"/>
+                <use href="#board-cross" x="150" y="750"/>
+                <use href="#board-cross" x="750" y="750"/>
+              </g>
+              <g class="board-river">
+                <text x="245" y="505" dominant-baseline="middle">楚河</text>
+                <text x="655" y="505" dominant-baseline="middle">漢界</text>
+              </g>
+            </svg>
+            <div class="board-grid" id="replay-board" role="group" aria-label="当前棋局"></div>
+            <div class="board-files" id="replay-files" aria-hidden="true">
+              <span>a</span><span>b</span><span>c</span><span>d</span><span>e</span><span>f</span><span>g</span><span>h</span><span>i</span>
+            </div>
+            <div class="board-ranks" id="replay-ranks" aria-hidden="true">
+              <span>9</span><span>8</span><span>7</span><span>6</span><span>5</span><span>4</span><span>3</span><span>2</span><span>1</span><span>0</span>
+            </div>
+            <p class="board-note" id="replay-board-note">等待棋谱</p>
+          </div>
+        </div>
+        <div class="replay-controls">
+          <div class="replay-timeline">
+            <label class="small muted" for="replay-sequence">棋谱进度</label>
+            <span id="replay-ply">0 / 0</span>
+            <input id="replay-sequence" type="range" min="0" max="0" step="1" value="0" disabled>
+          </div>
+          <div class="replay-transport">
+            <div class="transport-buttons">
+              <button id="replay-prev" type="button" disabled>上一步</button>
+              <button id="replay-play" type="button" class="replay-primary" disabled>播放</button>
+              <button id="replay-next" type="button" disabled>下一步</button>
+            </div>
+            <label class="replay-speed">
+              <span>倍速</span>
+              <select id="replay-speed">
+                <option value="0.5">0.5×</option>
+                <option value="1" selected>1×</option>
+                <option value="2">2×</option>
+                <option value="4">4×</option>
+              </select>
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <aside class="replay-details" aria-label="对局明细">
+        <section class="replay-inspect" aria-labelledby="replay-inspect-heading">
+          <h2 id="replay-inspect-heading">当前走子</h2>
+          <dl class="detail-list">
+            <div><dt>着法</dt><dd id="replay-action">—</dd></div>
+            <div><dt>揭子</dt><dd id="replay-reveal">—</dd></div>
+            <div><dt>吃子</dt><dd id="replay-capture">—</dd></div>
+            <div><dt>局面状态</dt><dd id="replay-wdl">—</dd></div>
+          </dl>
+        </section>
+        <section class="replay-captures" aria-labelledby="replay-captures-heading">
+          <h2 id="replay-captures-heading">已吃棋子</h2>
+          <div class="capture-row">
+            <h3 id="replay-own-label">当前方已吃</h3>
+            <div class="capture-tray" id="replay-own-captures" aria-labelledby="replay-own-label"></div>
+          </div>
+          <div class="capture-row">
+            <h3 id="replay-opponent-label">对手已吃</h3>
+            <div class="capture-tray" id="replay-opponent-captures" aria-labelledby="replay-opponent-label"></div>
+          </div>
+        </section>
+        <section class="replay-movelist" aria-labelledby="replay-moves-heading">
+          <h2 id="replay-moves-heading">着法记录</h2>
+          <ol id="replay-moves" class="replay-moves">
+            <li class="list-empty">等待棋谱</li>
+          </ol>
+        </section>
+      </aside>
+    </div>
+  </main>
+</body>
+</html>

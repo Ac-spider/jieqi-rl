@@ -17,6 +17,7 @@ class _View:
     viewer: int | None = None
     board: str = "." * 90
     pools: tuple = ()
+    reveal: int | None = None
 
     @property
     def legal_actions(self):
@@ -30,6 +31,7 @@ def fake_game(monkeypatch):
         continuation_moves = []
         open_handles = 0
         terminal_on_seven = False
+        vary_world_scores = False
 
         def __init__(self, root, world):
             self.root = root
@@ -53,13 +55,14 @@ def fake_game(monkeypatch):
         def observe(self):
             assert self.outcome is None
             turn = (self.root.turn + len(self.history)) % 2
-            return _View(self.root.root, turn, tuple(self.history))
+            reveal = self.world % 4 if self.vary_world_scores else None
+            return _View(self.root.root, turn, tuple(self.history), reveal=reveal)
 
         def step(self, action):
             if not self.history:
                 self.root_moves.append((self.root.root, self.world, action))
                 if self.terminal_on_seven and action == 7:
-                    self.outcome = 1
+                    self.outcome = -1 if self.vary_world_scores and self.world % 2 == 0 else 1
             else:
                 self.continuation_moves.append((self.root.root, self.world, action))
             self.history.append(action)
@@ -125,6 +128,39 @@ def test_terminal_and_leaf_scores_use_the_root_perspective(fake_game):
     assert len(calls[1]) == 2
     assert all(view.history == (9,) for view in calls[1])
     assert fake_game.open_handles == 0
+
+
+def test_split_uses_single_search_and_weights_odd_worlds_in_both_score_paths(fake_game):
+    fake_game.terminal_on_seven = True
+    fake_game.vary_world_scores = True
+    roots = [_View(0, 0), _View(1, 1)]
+    calls = []
+
+    def evaluator(views):
+        logits, _ = _evaluator(calls)(views)
+        return logits, np.asarray([(view.reveal or 0) / 4 for view in views], dtype=np.float32)
+
+    split = Search(evaluator, candidates=2, worlds=5, depth=0, rng=Random(5))
+    first, second = split.evaluate_split(roots)
+
+    assert first == [((7, 1.0), (9, -0.25)), ((7, 1.0), (9, -0.25))]
+    assert second == [((7, 1 / 3), (9, -1 / 3)), ((7, 1 / 3), (9, -0.25))]
+    assert len(fake_game.root_moves) == 2 * 2 * 5
+    assert len(calls) == 2  # A shared root prediction and a shared leaf prediction.
+    assert fake_game.open_handles == 0
+
+    unsplit = Search(evaluator, candidates=2, worlds=5, depth=0, rng=Random(5)).evaluate(roots)
+    for left, right, combined in zip(first, second, unsplit, strict=True):
+        for (left_action, left_score), (right_action, right_score), (action, score) in zip(
+            left, right, combined, strict=True
+        ):
+            assert left_action == right_action == action
+            assert score == pytest.approx((2 * left_score + 3 * right_score) / 5)
+
+
+def test_split_search_requires_at_least_two_worlds():
+    with pytest.raises(ValueError, match="at least two worlds"):
+        Search(_evaluator([]), worlds=1).evaluate_split([_View(0, 0)])
 
 
 def test_seeded_search_repeats_samples_and_tie_breaks_by_root_prior(fake_game):

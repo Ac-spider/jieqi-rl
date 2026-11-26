@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>揭棋训练监控</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="dashboard.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到训练数据</a>
+  <main id="main" class="dashboard">
+    <header class="masthead">
+      <div class="title-block">
+        <h1>揭棋训练监控</h1>
+        <p id="run-label" class="run-label">等待训练任务</p>
+      </div>
+      <div class="connection" aria-label="连接状态">
+        <span id="status-pill" class="status-pill" data-state="idle" role="status">连接中</span>
+        <span id="status-time" class="muted small">等待更新</span>
+        <button id="refresh-button" type="button" class="refresh-button">立即刷新</button>
+      </div>
+    </header>
+    <p id="status-note" class="status-note muted small"></p>
+    <nav class="dashboard-nav" aria-label="训练监控导航">
+      <a href="#training-history">训练历史</a>
+      <a href="#round-details">轮次明细</a>
+      <a href="#external-evaluation">外部评测</a>
+      <a href="/replay">对局回放</a>
+    </nav>
+
+    <section class="summary" aria-label="最近一轮概览">
+      <dl class="metrics">
+        <div class="metric metric-primary">
+          <dt>已完成轮次</dt>
+          <dd>
+            <strong id="kpi-round" class="metric-value">—</strong>
+            <span id="kpi-round-note" class="metric-note">等待轮次记录</span>
+            <progress id="progress-bar" class="training-progress" max="1" value="0" aria-label="训练轮次进度"></progress>
+          </dd>
+        </div>
+        <div class="metric">
+          <dt>整轮吞吐（局 / 小时）</dt>
+          <dd>
+            <strong id="kpi-games-hour" class="metric-value">—</strong>
+            <span id="kpi-throughput-note" class="metric-note">局 / 小时</span>
+          </dd>
+        </div>
+        <div class="metric">
+          <dt>最近一轮和棋率</dt>
+          <dd>
+            <strong id="kpi-draws" class="metric-value">—</strong>
+            <span class="metric-note">实际终局结果</span>
+          </dd>
+        </div>
+        <div class="metric">
+          <dt>单卡显存峰值</dt>
+          <dd>
+            <strong id="kpi-memory" class="metric-value">—</strong>
+            <span class="metric-note">训练进程分配 · GiB</span>
+          </dd>
+        </div>
+      </dl>
+    </section>
+
+    <section id="training-history" class="section trend" aria-labelledby="trend-title">
+      <div class="section-heading">
+        <div>
+          <h2 id="trend-title">训练趋势</h2>
+          <p id="latest-round-time" class="muted small">等待首轮完成</p>
+        </div>
+        <label class="window-select" for="history-window">
+          <span>显示范围</span>
+          <select id="history-window">
+            <option value="all" selected>全部轮次</option>
+            <option value="20">最近 20 轮</option>
+            <option value="50">最近 50 轮</option>
+            <option value="100">最近 100 轮</option>
+          </select>
+        </label>
+      </div>
+      <article class="chart-panel metric-explorer" aria-labelledby="metric-heading">
+        <div class="chart-heading">
+          <h3 id="metric-heading">指标历史</h3>
+          <div class="history-controls">
+            <label class="window-select" for="metric-category">
+              <span>类别</span>
+              <select id="metric-category">
+                <option value="game">对局</option>
+                <option value="timing">耗时</option>
+                <option value="optimizer">优化与校准</option>
+                <option value="policy">策略</option>
+                <option value="hardware">硬件峰值</option>
+              </select>
+            </label>
+            <label class="window-select" for="metric-picker">
+              <span>指标</span>
+              <select id="metric-picker" disabled>
+                <option>等待指标</option>
+              </select>
+            </label>
+          </div>
+        </div>
+        <p id="metric-note" class="chart-caption">按轮次查看已记录的训练指标</p>
+        <ul id="metric-trend-legend" class="chart-legend" aria-label="指标历史图例"></ul>
+        <div id="metric-trend-chart" class="chart-canvas" aria-describedby="metric-trend-summary">
+          <p class="chart-empty">等待训练指标记录</p>
+        </div>
+        <p id="metric-trend-summary" class="visually-hidden">暂无训练指标历史。</p>
+      </article>
+      <div class="trend-layout">
+        <article class="chart-panel" aria-labelledby="throughput-heading">
+          <div class="chart-heading">
+            <h3 id="throughput-heading">对局吞吐</h3>
+            <ul id="throughput-legend" class="chart-legend" aria-label="吞吐图例"></ul>
+          </div>
+          <div id="throughput-chart" class="chart-canvas" aria-describedby="throughput-summary">
+            <p class="chart-empty">等待吞吐记录</p>
+          </div>
+          <p id="throughput-summary" class="visually-hidden">暂无吞吐数据。</p>
+        </article>
+        <article class="chart-panel" aria-labelledby="strategy-heading">
+          <div class="chart-heading">
+            <h3 id="strategy-heading">策略变化</h3>
+            <ul id="strategy-legend" class="chart-legend" aria-label="策略图例"></ul>
+          </div>
+          <div id="strategy-chart" class="chart-canvas" aria-describedby="strategy-summary">
+            <p class="chart-empty">等待策略记录</p>
+          </div>
+          <p id="strategy-summary" class="visually-hidden">暂无策略数据。</p>
+        </article>
+        <article class="chart-panel" aria-labelledby="game-length-heading">
+          <div class="chart-heading">
+            <h3 id="game-length-heading">训练局长</h3>
+            <ul id="game-length-legend" class="chart-legend" aria-label="训练局长图例"></ul>
+          </div>
+          <p class="chart-caption">半回合 · 每走一步计一个半回合</p>
+          <div id="game-length-chart" class="chart-canvas" aria-describedby="game-length-summary">
+            <p class="chart-empty">等待自博弈局长记录</p>
+          </div>
+          <p id="game-length-summary" class="visually-hidden">暂无自博弈局长数据。</p>
+        </article>
+        <article class="chart-panel" aria-labelledby="draw-boundary-heading">
+          <div class="chart-heading">
+            <h3 id="draw-boundary-heading">训练对局和棋</h3>
+            <ul id="draw-boundary-legend" class="chart-legend" aria-label="训练对局和棋图例"></ul>
+          </div>
+          <p class="chart-caption">占全部训练对局的比例，两种终局边界可能重叠</p>
+          <div id="draw-boundary-chart" class="chart-canvas" aria-describedby="draw-boundary-summary">
+            <p class="chart-empty">等待自博弈和棋记录</p>
+          </div>
+          <p id="draw-boundary-summary" class="visually-hidden">暂无自博弈和棋原因数据。</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="round-details" class="section round" aria-labelledby="round-title">
+      <div class="section-heading">
+        <h2 id="round-title">轮次明细</h2>
+        <label class="window-select" for="round-picker">
+          <span>查看轮次</span>
+          <select id="round-picker">
+            <option value="latest">最新已完成轮次</option>
+          </select>
+        </label>
+      </div>
+      <div class="detail-layout">
+        <article class="detail-panel" aria-labelledby="games-heading">
+          <h3 id="games-heading">对局结果</h3>
+          <div id="wdl-chart" class="wdl-bar" aria-hidden="true">
+            <span id="wdl-red-bar" class="wdl-segment wdl-segment-red"></span>
+            <span id="wdl-draw-bar" class="wdl-segment wdl-segment-draw"></span>
+            <span id="wdl-black-bar" class="wdl-segment wdl-segment-black"></span>
+          </div>
+          <dl class="wdl-summary">
+            <div><dt class="wdl-label wdl-label-red">红胜</dt><dd id="wdl-red">—</dd></div>
+            <div><dt class="wdl-label wdl-label-draw">和棋</dt><dd id="wdl-draw">—</dd></div>
+            <div><dt class="wdl-label wdl-label-black">黑胜</dt><dd id="wdl-black">—</dd></div>
+          </dl>
+          <dl id="game-details" class="detail-list">
+            <div><dt>完成对局</dt><dd>—</dd></div>
+            <div><dt>总半回合</dt><dd>—</dd></div>
+          </dl>
+        </article>
+        <article class="detail-panel" aria-labelledby="rollout-heading">
+          <h3 id="rollout-heading">采样耗时</h3>
+          <dl id="rollout-details" class="detail-list">
+            <div><dt>总采样时间</dt><dd>—</dd></div>
+            <div><dt>模型推理时间</dt><dd>—</dd></div>
+          </dl>
+        </article>
+        <article class="detail-panel" aria-labelledby="update-heading">
+          <h3 id="update-heading">参数更新</h3>
+          <dl id="training-details" class="detail-list">
+            <div><dt>更新时间</dt><dd>—</dd></div>
+            <div><dt>近似 KL</dt><dd>—</dd></div>
+          </dl>
+        </article>
+      </div>
+      <article class="round-policy" aria-labelledby="policy-heading">
+        <h3 id="policy-heading">分阶段策略统计</h3>
+        <div class="table-scroll" tabindex="0" role="region" aria-labelledby="policy-heading">
+          <table>
+            <thead>
+              <tr><th scope="col">阶段</th><th scope="col">归一化熵</th><th scope="col">最高动作概率</th><th scope="col">近确定占比</th><th scope="col">低熵占比</th></tr>
+            </thead>
+            <tbody id="policy-rows">
+              <tr><td colspan="5" class="empty-cell">等待分阶段策略记录</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+
+    <section class="section devices" aria-labelledby="devices-title">
+      <div class="section-heading">
+        <div>
+          <h2 id="devices-title">NPU 设备</h2>
+          <p id="device-time" class="muted small">等待设备采样</p>
+        </div>
+      </div>
+      <div class="table-scroll device-table" tabindex="0" role="region" aria-labelledby="devices-title">
+        <table>
+          <thead>
+            <tr><th scope="col">设备</th><th scope="col">AICore</th><th scope="col">HBM 已用 / 总量（GiB）</th><th scope="col">温度（°C）</th><th scope="col">分配 / 保留峰值（GiB）</th></tr>
+          </thead>
+          <tbody id="device-rows">
+            <tr><td colspan="5" class="empty-cell">等待设备采样</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="external-evaluation" class="section opponents" aria-labelledby="opponents-title">
+      <div class="section-heading">
+        <div>
+          <h2 id="opponents-title">外部引擎评测</h2>
+          <p id="external-sample-note" class="muted small"></p>
+          <p id="external-report-note" class="muted small"></p>
+        </div>
+        <label class="window-select" for="opponent-engine">
+          <span>评测对手</span>
+          <select id="opponent-engine">
+            <option value="all">全部引擎</option>
+          </select>
+        </label>
+      </div>
+      <div class="trend-layout external-trends">
+        <article class="chart-panel" aria-labelledby="external-results-heading">
+          <div class="chart-heading">
+            <h3 id="external-results-heading">胜和负趋势</h3>
+            <ul id="external-results-legend" class="chart-legend" aria-label="外部评测胜和负图例"></ul>
+          </div>
+          <p class="chart-caption">以当前训练模型为视角，占已完成评测对局的比例</p>
+          <div id="external-results-chart" class="chart-canvas" aria-describedby="external-results-summary">
+            <p class="chart-empty">等待胜和负记录</p>
+          </div>
+          <p id="external-results-summary" class="visually-hidden">暂无外部评测胜和负数据。</p>
+        </article>
+        <article class="chart-panel" aria-labelledby="external-length-heading">
+          <div class="chart-heading">
+            <h3 id="external-length-heading">评测局长</h3>
+            <ul id="external-length-legend" class="chart-legend" aria-label="外部评测局长图例"></ul>
+          </div>
+          <p class="chart-caption">半回合 · 按检查点统计</p>
+          <div id="external-length-chart" class="chart-canvas" aria-describedby="external-length-summary">
+            <p class="chart-empty">等待评测局长记录</p>
+          </div>
+          <p id="external-length-summary" class="visually-hidden">暂无外部评测局长数据。</p>
+        </article>
+        <article class="chart-panel" aria-labelledby="external-draw-heading">
+          <div class="chart-heading">
+            <h3 id="external-draw-heading">评测和棋边界</h3>
+            <ul id="external-draw-legend" class="chart-legend" aria-label="外部评测和棋边界图例"></ul>
+          </div>
+          <p class="chart-caption">无吃子达 80 半回合、局面重复至少 3 次，占全部完成对局的比例</p>
+          <div id="external-draw-chart" class="chart-canvas" aria-describedby="external-draw-summary">
+            <p class="chart-empty">等待评测和棋记录</p>
+          </div>
+          <p id="external-draw-summary" class="visually-hidden">暂无外部评测和棋原因数据。</p>
+        </article>
+      </div>
+      <div class="table-scroll opponent-table" tabindex="0" role="region" aria-labelledby="opponents-title">
+        <table>
+          <thead>
+            <tr><th scope="col">检查点</th><th scope="col">引擎</th><th scope="col">对局</th><th scope="col">胜 / 和 / 负</th><th scope="col">得分率</th><th scope="col">平均局长（半回合）</th><th scope="col">无吃子和棋</th><th scope="col">重复局面和棋</th><th scope="col">协议异常</th></tr>
+          </thead>
+          <tbody id="opponent-rows">
+            <tr><td colspan="9" class="empty-cell">暂无已完成的外部评测</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="section warnings" aria-labelledby="warnings-title">
+      <div class="section-heading">
+        <h2 id="warnings-title">训练告警</h2>
+      </div>
+      <ul id="warning-list" class="warning-list">
+        <li class="muted">等待采集结果</li>
+      </ul>
+    </section>
+  </main>
+</body>
+</html>

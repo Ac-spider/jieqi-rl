@@ -25,6 +25,13 @@ python -m jieqi_rl.evaluation --a direct:runs/smoke/last.pt --b random --pairs 2
 
 ## 模型与联赛
 
+- `--algorithm alphazero` 让学习方每步用 PUCT 搜索。每次模拟根据根观测采样暗子，树按行动方的完整观测保存访问次数和价值。前 30 个半回合按访问次数采样，随后走访问最多的着法。策略头拟合根访问分布，真实赛果头拟合该方视角的终局胜、和、负。仍可与联赛快照对弈，对手的走法不写入训练样本。
+- AlphaZero 搜索默认每步 32 次模拟。同一批在跑的棋局合并做叶节点推理。`--az-simulations`、`--az-opening-plies` 和 `--az-temperature` 控制模拟预算和开局采样。日志记录搜索决策数、访问分布熵、首选访问占比和搜索前后的价值差。
+- `--az-root-selection gumbel --az-simulations 16 --az-gumbel-candidates 4` 在根部抽选候选。同轮候选共用暗子样本，经逐轮淘汰后选着。策略头学习去掉抽样噪声后的完整合法着法分布。日志分别记录实际树访问和训练目标的集中程度。
+- `--critic-aux` 为 AlphaZero 主干增加两个辅助头，预测当前走法立即获胜、对手下一着立即获胜、五个半回合内损失已亮明的大子，以及五、十个半回合后的可见子力差变化。标签取自按规则完成的采样对局，影响共享表示。规则胜和负头仍用真实终局监督，并继续为搜索估值。
+- `--az-upgrade --az-root-selection gumbel --az-simulations 12 --az-gumbel-candidates 3` 使用原生裁判核验可确定的根节点终局，并把成对候选比较的预算按需提高到 24。动作 Q 头只从实际搜索访问过的着法学习，预测小幅参与候选排序。困难局面用较深搜索刷新策略，历史样本没有赛果监督。旧联赛权重可在保持原参数优化器状态的同时启用 Q 头。
+- `--use-actor-shards` 接收独立 GPU 采样进程为当前轮生成的完整对局。`python -m scripts.inspire_jieqi_actor --help` 查看单节点采样启动器。采样进程按检查点版本冻结策略，完整分片写入 `actor-shards/` 后才进入训练。跨资源组的采样作业可以独立退出或重排，学习进程继续采自己的对局。
+- 用 PPO 断点初始化时，在独立运行目录放入 `last.pt` 和其引用的快照，并指定 `--resume --algorithm alphazero --warm-start-ppo`。第一次更新沿用模型和联赛状态，并初始化 AdamW；随后恢复时读取已保存的 AlphaZero 优化器。
 - 棋盘 90 个格子 token、一个全局 token、八个历史 token。历史编码器读最近 64 个半回合，主干 14 层、宽度 768、12 个注意力头。策略头给起终点对打分并屏蔽非法走法。两个价值头共用主干，分别预测 PPO 使用的训练效用分布和棋规判定的胜和负分布。
 - 局面和历史按观察者投影。裁判保留真实暗子和随机种子。搜索只从观测约束下的候选布局不放回采样，同一根局面的候选着法共享采样布局，模拟中的双方按各自观测走子。首版采样未纳入对手历史行为的似然。搜索深度以试走候选之后的半回合数计，默认 `1`，使非终局叶节点回到根玩家走棋。
 - 搜索对每个根局面只重放一次公开历史，其余采样布局在它上面直接重发暗子身份，不再逐个重放。
@@ -86,6 +93,26 @@ python scripts/reward_ablation.py --out runs/ablation --device cuda --arms plain
 | `rules_wdl_diagnostics` | 采样时真实赛果头对实际终局的 NLL、Brier 分数、校准误差、高置信误判率，以及两种价值估计的差距。 |
 | `game_diagnostics` | 局长 P50/P95/P99、曾有可观测子力优势至少相当于一辆车后实际胜和负的次数，以及和棋结束时触及无吃子或重复局面边界的次数。两种边界信号可能重合。 |
 | `optimizer_sample_fraction` `grad_norm_max` `grad_clipped_fraction` | 实际使用的样本比例、裁剪前梯度范数峰值和触发梯度裁剪的比例。 |
+| `search_target_diagnostics` | 搜索标注抽中的局面数、接受数，以及已接受局面的平均置信权重和两组布局中较小的首选差距。 |
+| `search_policy_loss` `search_optimizer_labels` | 已参与更新的搜索标注的平均置信加权交叉熵和使用次数。`rollout_phase_mean_seconds.search_targets` 记录每卡平均标注耗时。 |
+
+### 实时网页
+
+在项目根目录运行以下命令，然后打开 [本机训练监控](http://127.0.0.1:8765)。网页服务只监听本机。默认每 15 秒通过一次 SSH 读取训练进程和昇腾设备，策略指标在每轮日志写入后更新。
+
+```text
+python -m scripts.training_dashboard runs/league --remote-repo /path/to/jieqi_rl --ssh-command "ssh node5" --source-label node5
+```
+
+Inspire 训练可通过容量监控的状态文件查看实时作业和历史轮次。例如：
+
+```text
+python -m scripts.training_dashboard node5-tactics-20261126 --inspire-state runs/inspire-jieqi-source-20261126/tactical-capacity-state.json --poll-seconds 30
+```
+
+`--ssh-command` 可指定现有 SSH 启动器。读取本地训练日志时省略远端参数。用 `--evaluation runs/<评测目录>` 加载本地公开引擎报告。新报告从模型检查点读取轮次，可用 `--evaluation-iteration` 补充缺少轮次的旧报告。看板可按引擎对比胜和负、局长和终局判和边界，趋势只合并使用同一评测设置且配对完整的报告。
+
+打开 [对局回放](http://127.0.0.1:8765/replay)，可从上述评测报告选一盘棋播放。回放由本机裁判逐步还原，双方视角分别显示各自当时可知的暗子和吃子信息。
 
 ## 昇腾八卡
 
@@ -97,11 +124,25 @@ torchrun --standalone --nproc-per-node=8 -m jieqi_rl.train --device npu --bf16 -
 
 `last.pt` 是可恢复的训练状态。使用同一运行目录与种子，加 `--resume`，把 `--iterations` 设置为想达到的总轮数。对弈搜索完成配对评估后，可以在恢复时启用 `--search-fraction 0.1`。模型与规则的 CPU 路径可本地验证，昇腾端的实测吞吐需要在目标设备上取得。
 
+### 搜索策略目标
+
+`--search-targets-per-rank` 默认是 `0`。启用时，可先试 `--search-targets-per-rank 128 --search-target-weight 0.05 --search-target-temperature 0.1`。它与 `--search-fraction` 分别控制策略标注和联赛搜索对手，两者共用 `--search-start`、候选数、布局数及搜索深度。标注要求至少两个候选和两个可能布局。恢复训练时在启动参数中带上需要的标注设置。
+
+每轮从学习方有多种合法走法的局面均匀抽样。当前模型用走子方可见信息采样暗子布局，按真实胜和负头给搜索叶子估值。两组布局选出同一首选着法时，才把平均评分转换为候选分布。两组里较小的首选差距决定标注权重。策略头在已评估候选上额外拟合这个分布，实际走子仍由原策略采样，PPO 优势与两个价值头的目标仍按该盘对局生成。
+
 `python scripts/monitor_training.py RUN_DIR --expected-iterations 100` 读取当前进程、指标和最近日志，输出健康状态及趋势。`--reference-model` 使用约 2,600 万参数的八层同构网络，可以在另一块设备上同步训练，随后冻结检查点作为固定对手。
 
 需要在 CUDA 或 CPU 机器评测旧的昇腾检查点时，可先在昇腾端运行 `python scripts/export_policy.py SOURCE.pt PORTABLE.pt --source-npu`，导出 CPU 权重用于对打。可恢复训练的原文件保留优化器状态。
 
 裁判调用大部分时间持有 GIL，线程池实测没有加速，所以对局在单线程里顺序推进，原来的 `--workers` 参数已去掉。
+
+## Inspire 多节点续训
+
+把完整 `last.pt`、它引用的联赛快照、源码和固定版本的裁判放在各节点都能读取的共享目录。每个节点执行一次 `scripts/inspire_jieqi_train.py`，由它启动 CUDA BF16 和 NCCL。`--target-iteration` 是固定的最终轮次，重试时沿用。`--opponent-cache-size 2` 可跨轮复用冻结对手，`--checkpoint-mmap` 允许进程在加载同一检查点时共享文件页。
+
+`python scripts/inspire_jieqi_queue.py --help` 可查看免费队列、抢占重试及限额付费兜底的调度选项。控制器默认给每节点分配 64 GiB 的 NCCL 共享内存，只输出计划，传入 `--submit` 才提交。用相同本地状态文件恢复控制器，等待上一作业终止后再用共享的 `last.pt` 启动下一作业。
+
+`python scripts/inspire_jieqi_capacity.py --help` 可查看空闲整机监控。`--dry-run` 只读查询一次容量。持续运行时，控制器先等免费候选作业的所有节点就绪，再停止当前作业，从共享断点切换。用同一份状态文件恢复控制器，保留尚未完成的切换。一个训练目录由一个控制器负责。
 
 ## 配对评测
 

@@ -6,7 +6,7 @@ import math
 import random
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import repeat
 from typing import Protocol
 
@@ -39,9 +39,15 @@ class _ViewKey:
         return hash((view.board, view.turn, view.viewer, view.pools, len(view.history), view.history[-1:]))
 
 
+@dataclass(slots=True)
+class _RootScores:
+    turn: int
+    totals: dict[int, float] = field(default_factory=dict)
+
+
 @dataclass(frozen=True)
 class _Rollout:
-    root: int
+    root: _RootScores
     action: int
     game: Game
 
@@ -137,28 +143,46 @@ class Search:
 
     def evaluate(self, observations: Sequence[Observation]) -> CandidateScores:
         """Return each root's candidates in prior-policy order and its mean scores."""
+        return self._evaluate(observations, (self.worlds,))[0]
+
+    def evaluate_split(self, observations: Sequence[Observation]) -> tuple[CandidateScores, CandidateScores]:
+        """Score the first ``worlds // 2`` sampled layouts and the rest separately."""
+        first = self.worlds // 2
+        if not first:
+            raise ValueError("split search requires at least two worlds")
+        left, right = self._evaluate(observations, (first, self.worlds - first))
+        return left, right
+
+    def _evaluate(
+        self, observations: Sequence[Observation], world_counts: tuple[int, ...]
+    ) -> tuple[CandidateScores, ...]:
         if any(view.viewer is not None and view.viewer != view.turn for view in observations):
             raise ValueError("search requires the side-to-move observation")
         if any(not observation.legal_actions for observation in observations):
             raise ValueError("search requires a nonterminal root observation")
-        totals: list[dict[int, float]] = [{} for _ in observations]
+        groups = [[_RootScores(view.turn) for view in observations] for _ in world_counts]
         for observation, roots, logits, _ in self._predictions(observations, policy=True):
             assert logits is not None
             actions = self._candidate_actions(observation, logits, self.candidates)
-            for root in roots:
-                totals[root] = dict.fromkeys(actions, 0.0)
+            for group in groups:
+                for index in roots:
+                    group[index].totals = dict.fromkeys(actions, 0.0)
 
         with ExitStack() as stack:
             rollouts: list[_Rollout] = []
-            for root, (observation, actions) in enumerate(zip(observations, totals, strict=True)):
+            for index, observation in enumerate(observations):
                 # Replay once and close each temporary deal as soon as its branches exist.
                 with Game.from_observation(observation, self.rng) as base:
-                    for world in range(self.worlds):
-                        with (base.redeal(self.rng) if world else nullcontext(base)) as sampled:
-                            for action in actions:
-                                game = stack.enter_context(sampled.fork())
-                                game.step(action)
-                                rollouts.append(_Rollout(root, action, game))
+                    first_world = True
+                    for group, world_count in zip(groups, world_counts, strict=True):
+                        root = group[index]
+                        for _ in range(world_count):
+                            with (nullcontext(base) if first_world else base.redeal(self.rng)) as sampled:
+                                for action in root.totals:
+                                    game = stack.enter_context(sampled.fork())
+                                    game.step(action)
+                                    rollouts.append(_Rollout(root, action, game))
+                            first_world = False
 
             for _ in range(self.depth):
                 pending = [rollout for rollout in rollouts if rollout.game.outcome is None]
@@ -177,20 +201,20 @@ class Search:
                 if outcome is None:
                     pending.append(rollout)
                 else:
-                    root_turn = observations[rollout.root].turn
-                    totals[rollout.root][rollout.action] += outcome if root_turn == 0 else -outcome
+                    root = rollout.root
+                    root.totals[rollout.action] += outcome if root.turn == 0 else -outcome
 
             leaves = [rollout.game.observe() for rollout in pending]
             for leaf, indices, _, value in self._predictions(leaves, policy=False):
                 for index in indices:
                     rollout = pending[index]
-                    root_turn = observations[rollout.root].turn
-                    totals[rollout.root][rollout.action] += value if leaf.turn == root_turn else -value
+                    root = rollout.root
+                    root.totals[rollout.action] += value if leaf.turn == root.turn else -value
 
-        return [
-            tuple((action, total / self.worlds) for action, total in scores.items())
-            for scores in totals
-        ]
+        return tuple(
+            [tuple((action, total / world_count) for action, total in root.totals.items()) for root in group]
+            for group, world_count in zip(groups, world_counts, strict=True)
+        )
 
     def select(self, observations: Sequence[Observation]) -> list[int]:
         """Choose one action per root, breaking ties by the root policy prior."""

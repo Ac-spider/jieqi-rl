@@ -15,7 +15,7 @@ _SOURCE = Path(os.environ.get("JIEQI_REFEREE_ROOT", _ROOT / ".deps" / "jqe")).re
 if not (_SOURCE / "jieqi" / "native.py").is_file():
     raise ImportError("Run python scripts/bootstrap_referee.py to fetch the pinned Jieqi referee.")
 sys.path.insert(0, str(_SOURCE))
-from jieqi.native import GameStatus, NativeGame, NativeRules  # noqa: E402
+from jieqi.native import BasicStatus, GameStatus, NativeGame, NativeRules  # noqa: E402
 from jieqi.records import CaptureVisibility, ObservedMove, PoolKnowledge, RefereeRecord  # noqa: E402
 from jieqi.records import Observation as RefereeObservation  # noqa: E402
 from jieqi.setup import (  # noqa: E402
@@ -127,20 +127,29 @@ def load_rules() -> NativeRules:
 
 
 class _ForkableNativeGame(NativeGame):
-    def __init__(self, rules: NativeRules, initial_board: str):
+    def __init__(self, rules: NativeRules, initial_board: str, no_capture_plies: int = 0):
         self._initial_board = initial_board
+        self._initial_no_capture_plies = no_capture_plies
         clone = getattr(rules._lib, "jrl_game_clone", None)
         self._can_clone = clone is not None
         if clone is not None:
             clone.argtypes = [ct.c_void_p, ct.POINTER(ct.c_void_p), ct.POINTER(ct.c_char), ct.c_size_t]
             clone.restype = ct.c_int
-        super().__init__(rules, initial_board, Color.RED)
+        tactics = getattr(rules._lib, "jrl_tactical_outcomes", None)
+        self._can_tactics = tactics is not None
+        if tactics is not None:
+            tactics.argtypes = [
+                ct.c_void_p, ct.POINTER(ct.c_uint16), ct.c_size_t, ct.c_char_p, ct.c_size_t,
+                ct.c_char_p, ct.c_size_t, ct.POINTER(ct.c_int8), ct.POINTER(ct.c_char), ct.c_size_t,
+            ]
+            tactics.restype = ct.c_int
+        super().__init__(rules, initial_board, Color.RED, no_capture_plies)
 
     def fork(self, history: tuple[ObservedMove, ...]):
         source = self._open()
         if not self._can_clone:
             # An unextended upstream ABI can reconstruct the same public repetition ledger.
-            game = self.__class__(self._rules, self._initial_board)
+            game = self.__class__(self._rules, self._initial_board, self._initial_no_capture_plies)
             try:
                 for move in history:
                     token = coordinate(move.origin) + coordinate(move.destination)
@@ -153,8 +162,28 @@ class _ForkableNativeGame(NativeGame):
         game = self.__class__.__new__(self.__class__)
         game._rules, game._handle = self._rules, ct.c_void_p()
         game._initial_board, game._can_clone = self._initial_board, self._can_clone
+        game._initial_no_capture_plies = self._initial_no_capture_plies
+        game._can_tactics = self._can_tactics
         self._rules._call("jrl_game_clone", source, ct.byref(game._handle))
         return game
+
+    def tactical_outcomes(
+        self, view: Observation, occurrences: dict[tuple[str, Color], int]
+    ) -> tuple[int | None, ...]:
+        if not view.legal_actions:
+            return ()
+        if not self._can_tactics:
+            return _tactical_outcomes(self._rules, self, occurrences, view)
+        opponent = _COLORS[1 - view.turn]
+        repeated = "".join(board for (board, side), count in occurrences.items()
+                           if side == opponent and count >= 2).encode("ascii")
+        reveals = "".join(_possible_reveals(view)).encode("ascii")
+        count = len(view.legal_actions)
+        actions = (ct.c_uint16 * count)(*view.legal_actions)
+        output = (ct.c_int8 * count)()
+        self._rules._call("jrl_tactical_outcomes", self._open(), actions, count,
+                          reveals, len(reveals), repeated, len(repeated) // 90, output)
+        return tuple(None if value == 2 else value for value in output)
 
 
 class Game:
@@ -209,6 +238,10 @@ class Game:
                 packed_history=self._packed[viewer],
             )
         return self._observations[viewer]
+
+    def tactical_outcomes(self) -> tuple[int | None, ...]:
+        """Exact immediate results in mover perspective, aligned with legal actions."""
+        return self._native.tactical_outcomes(self.observe(), self._occurrences)
 
     def step(self, action: int) -> None:
         if self.outcome is not None:
@@ -313,6 +346,57 @@ class Game:
 
     def __exit__(self, *_):
         self.close()
+
+
+def _possible_reveals(view: Observation) -> tuple[Kind, ...]:
+    return tuple(kind for kind, count in zip(POOL_KINDS, view.pools[view.turn].candidates) if count)
+
+
+def _tactical_outcomes(
+    rules: NativeRules,
+    native: _ForkableNativeGame,
+    occurrences: dict[tuple[str, Color], int],
+    view: Observation,
+) -> tuple[int | None, ...]:
+    """A proof must hold for every feasible reveal, including currently unknown captures."""
+    side = _COLORS[view.turn]
+    opponent = side.opponent
+    sign = -1 if view.turn else 1
+    identities = _possible_reveals(view)
+    outcomes = []
+    for action in view.legal_actions:
+        origin, destination = divmod(action, 90)
+        token = action_token(action)
+        capture = view.board[destination] != "."
+        no_capture_plies = 0 if capture else view.no_capture_plies + 1
+        reveals = identities if view.board[origin] in "Xx" else (None,)
+        proven = None
+        for reveal in reveals:
+            board = rules.apply(view.board, side, token, reveal)
+            # The native repetition boundary resets on a capture or reveal.
+            # Two earlier matches are necessary for a quiet move to trigger it.
+            if not capture and reveal is None and occurrences.get((board, opponent), 0) >= 2:
+                with native.fork(view.history) as branch:
+                    branch.advance(token)
+                    absolute = _OUTCOMES[branch.snapshot().status]
+                result = None if absolute is None else sign * absolute
+            else:
+                status = rules.basic_status(board, opponent, no_capture_plies)
+                result = _BASIC_ROOT_RESULTS[status]
+            # One continuing or disagreeing outcome admits no exact terminal proof.
+            if result is None or (proven is not None and result != proven):
+                proven = None
+                break
+            proven = result
+        outcomes.append(proven)
+    return tuple(outcomes)
+
+
+_BASIC_ROOT_RESULTS = {
+    BasicStatus.ONGOING: None,
+    BasicStatus.LOSS_FOR_SIDE_TO_MOVE: 1,
+    BasicStatus.NO_CAPTURE_DRAW: 0,
+}
 
 
 def _advance_pools(

@@ -55,6 +55,8 @@ class ModelConfig:
     history_heads: int = 4
     history_tokens: int = 8
     action_width: int = 128
+    action_q_width: int = 0
+    critic_aux: bool = False
 
     @classmethod
     def small(cls) -> ModelConfig:
@@ -70,8 +72,13 @@ class ModelConfig:
         return cls(width=512, layers=8, heads=8, ffn_width=2048, history_width=128)
 
     def __post_init__(self) -> None:
-        if any(getattr(self, field.name) <= 0 for field in fields(self)):
+        if any(getattr(self, field.name) <= 0 for field in fields(self)
+               if field.name not in {"action_q_width", "critic_aux"}):
             raise ValueError("Model dimensions and layer counts must be positive")
+        if type(self.action_q_width) is not int or self.action_q_width < 0:
+            raise ValueError("Action Q width must be a nonnegative integer")
+        if type(self.critic_aux) is not bool:
+            raise ValueError("Critic auxiliaries must be enabled with a boolean")
         if self.width % self.heads or self.history_width % self.history_heads:
             raise ValueError("Model widths must be divisible by their attention head counts")
 
@@ -236,8 +243,53 @@ class HistoryEncoder(nn.Module):
         return self.projection(tokens[:, :summary.shape[1]])
 
 
+class ActionValueHead(nn.Module):
+    """Rules-outcome expectation for a legal move from its mover's view."""
+
+    def __init__(self, board_width: int, width: int) -> None:
+        super().__init__()
+        self.origin = nn.Linear(board_width, width)
+        self.destination = nn.Linear(board_width, width)
+        self.readout = nn.Linear(width, 1)
+        self.reset_readout()
+
+    def reset_readout(self) -> None:
+        # Uniform initial action values preserve the base policy during migration.
+        nn.init.zeros_(self.readout.weight)
+        nn.init.zeros_(self.readout.bias)
+
+    def forward(self, board: Tensor, origins: Tensor, destinations: Tensor) -> Tensor:
+        width = self.readout.in_features
+        source = self.origin(board).gather(1, origins.unsqueeze(-1).expand(-1, -1, width))
+        target = self.destination(board).gather(1, destinations.unsqueeze(-1).expand(-1, -1, width))
+        return self.readout(source * target).squeeze(-1).float().tanh()
+
+
+class CriticAuxHead(nn.Module):
+    """Short-horizon tactical and visible-material predictions from the root mover's view."""
+
+    def __init__(self, model_width: int) -> None:
+        super().__init__()
+        width = min(model_width, 128)
+        self.input = nn.Linear(model_width, width)
+        self.tactical = nn.Linear(width, 3)
+        self.material = nn.Linear(width, 2)
+        self.reset_readouts()
+
+    def reset_readouts(self) -> None:
+        for head in (self.tactical, self.material):
+            nn.init.zeros_(head.weight)
+            nn.init.zeros_(head.bias)
+
+    def forward(self, summary: Tensor) -> tuple[Tensor, Tensor]:
+        features = F.gelu(self.input(summary))
+        # The material targets are signed horizon-5/10 changes divided by ten
+        # soldier equivalents and clipped to [-1, 1].
+        return self.tactical(features).float(), self.material(features).float().tanh()
+
+
 class PolicyValueNet(nn.Module):
-    """Shared board/history encoder with policy, training WDL and rules WDL heads."""
+    """Shared board/history encoder with policy, WDL and optional move-value heads."""
 
     def __init__(self, config: ModelConfig = ModelConfig()) -> None:
         super().__init__()
@@ -256,6 +308,8 @@ class PolicyValueNet(nn.Module):
         self.value = nn.Sequential(nn.Linear(config.width, 256), nn.GELU(), nn.Linear(256, 3))
         self.outcome = nn.Sequential(nn.Linear(config.width, 256), nn.GELU(), nn.Linear(256, 3))
         self._reset_outcome()
+        self.action_q = ActionValueHead(config.width, config.action_q_width) if config.action_q_width else None
+        self.critic_aux = CriticAuxHead(config.width) if config.critic_aux else None
         squares = torch.arange(SQUARES)
         self.register_buffer("squares", squares, persistent=False)
         self.register_buffer("ranks", squares // 9, persistent=False)
@@ -281,15 +335,18 @@ class PolicyValueNet(nn.Module):
         illegal.scatter_(1, legal_actions, False)
         return scores.masked_fill(illegal[:, :-1], -torch.inf)
 
-    def _packed_policy(self, board: Tensor, black_to_move: Tensor, legal_actions: Tensor) -> Tensor:
+    def _legal_pair_indexes(
+        self, black_to_move: Tensor, legal_actions: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor]:
         padding = legal_actions == ACTIONS
         actions = legal_actions.masked_fill(padding, 0)
+        order = torch.where(black_to_move[:, None], self.flipped_squares, self.squares)
+        return order.gather(1, actions // SQUARES), order.gather(1, actions % SQUARES), padding
+
+    def _packed_policy(self, board: Tensor, origin_indexes: Tensor, destination_indexes: Tensor, padding: Tensor) -> Tensor:
         # Project the canonical board once and score only the requested pairs.
         origins = self.origins(board).float()
         destinations = self.destinations(board).float()
-        order = torch.where(black_to_move[:, None], self.flipped_squares, self.squares)
-        origin_indexes = order.gather(1, actions // SQUARES)
-        destination_indexes = order.gather(1, actions % SQUARES)
         width = self.config.action_width
         origins = origins.gather(1, origin_indexes.unsqueeze(-1).expand(-1, -1, width))
         destinations = destinations.gather(1, destination_indexes.unsqueeze(-1).expand(-1, -1, width))
@@ -299,9 +356,13 @@ class PolicyValueNet(nn.Module):
 
     def forward(
         self, batch: ModelInput, *, include_outcome: bool = False, packed_policy: bool = False,
-        value_only: bool = False,
-    ) -> Tensor | tuple[Tensor, Tensor] | tuple[Tensor, Tensor, Tensor]:
-        """Score absolute or packed actions, or return just the selected WDL logits."""
+        value_only: bool = False, include_action_q: bool = False, include_critic_aux: bool = False,
+    ) -> Tensor | tuple[Tensor, ...]:
+        """Score moves and values, appending elected auxiliary heads after core outputs."""
+        if include_action_q and (self.action_q is None or value_only):
+            raise ValueError("Action Q requires an enabled head and a policy forward")
+        if include_critic_aux and self.critic_aux is None:
+            raise ValueError("Critic auxiliary heads are disabled")
         board = self.piece_embedding(batch.board)
         board = board + self.rank_embedding(self.ranks) + self.file_embedding(self.files)
         history = self.history_encoder(batch.history, batch.history_valid)
@@ -313,26 +374,55 @@ class PolicyValueNet(nn.Module):
         summary = tokens[:, SQUARES]
         if value_only:
             value_head = self.outcome if include_outcome else self.value
-            return value_head(summary).float()
-        policy_head = self._packed_policy if packed_policy else self._policy
-        logits = policy_head(tokens[:, :SQUARES], batch.black_to_move, batch.legal_actions)
+            value = value_head(summary).float()
+            return (value, *self.critic_aux(summary)) if include_critic_aux else value
+        board = tokens[:, :SQUARES]
+        if packed_policy or include_action_q:
+            origins, destinations, padding = self._legal_pair_indexes(batch.black_to_move, batch.legal_actions)
+        if packed_policy:
+            logits = self._packed_policy(board, origins, destinations, padding)
+        else:
+            logits = self._policy(board, batch.black_to_move, batch.legal_actions)
         shaped = self.value(summary).float()
+        outputs = (logits, shaped)
         if include_outcome:
-            return logits, shaped, self.outcome(summary).float()
-        return logits, shaped
+            outputs += (self.outcome(summary).float(),)
+        if include_action_q:
+            action_values = self.action_q(board, origins, destinations).masked_fill(padding, 0.0)
+            if not packed_policy:
+                absolute = action_values.new_zeros((board.shape[0], ACTIONS + 1))
+                action_values = absolute.scatter(1, batch.legal_actions, action_values)[:, :ACTIONS]
+            outputs += (action_values,)
+        if include_critic_aux:
+            outputs += self.critic_aux(summary)
+        return outputs
 
 
 def load_policy_state(model: PolicyValueNet, state: Mapping[str, Tensor]) -> bool:
-    """Load a checkpoint strictly, allowing only a wholly absent legacy rules head."""
+    """Load a checkpoint strictly except for wholly absent optional value heads."""
     expected = set(model.state_dict())
     supplied = set(state)
-    outcome_keys = {f"outcome.{key}" for key in model.outcome.state_dict()}
-    if expected - supplied == outcome_keys and supplied <= expected:
-        model.load_state_dict(state, strict=False)
+    missing = expected - supplied
+    heads = {"outcome": model.outcome, "action_q": model.action_q, "critic_aux": model.critic_aux}
+    missing_heads = set()
+    optional = set()
+    for name, head in heads.items():
+        if head is not None:
+            keys = {f"{name}.{key}" for key in head.state_dict()}
+            if keys <= missing:
+                optional.update(keys)
+                missing_heads.add(name)
+    model.load_state_dict(state, strict=not (optional and missing == optional and supplied <= expected))
+    if "outcome" in missing_heads:
         model._reset_outcome()
-        return False
-    model.load_state_dict(state)
-    return True
+    if "action_q" in missing_heads:
+        model.action_q.origin.reset_parameters()
+        model.action_q.destination.reset_parameters()
+        model.action_q.reset_readout()
+    if "critic_aux" in missing_heads:
+        model.critic_aux.input.reset_parameters()
+        model.critic_aux.reset_readouts()
+    return "outcome" not in missing_heads
 
 
 def expected_outcome(wdl_logits: Tensor, draw: float = 0.0) -> Tensor:

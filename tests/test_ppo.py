@@ -1,9 +1,10 @@
+from math import log
 from random import Random
 
 import pytest
 import torch
 
-from jieqi_rl.ppo import Decision, episode_samples, ppo_terms
+from jieqi_rl.ppo import Decision, SearchTarget, alphazero_terms, episode_samples, ppo_terms, search_policy_loss
 from jieqi_rl.reward import RewardConfig
 
 WIN, DRAW, LOSS = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
@@ -101,3 +102,98 @@ def test_clip_fraction_counts_ratios_outside_the_trust_region():
         torch.ones(3), torch.tensor([DRAW] * 3), 0.2,
     )
     assert clipped.tolist() == [0, 0, 1]
+
+
+def test_search_policy_loss_is_confidence_weighted_only_on_evaluated_moves():
+    logits = torch.tensor([
+        [0, 20, log(3), -torch.inf],
+        [-torch.inf, 30, -torch.inf, -torch.inf],
+        [10, -2, 4, -torch.inf],
+        [-torch.inf, 30, -torch.inf, -torch.inf],
+    ], requires_grad=True)
+    slots = torch.tensor([[2, 0, -1], [-1, -1, -1], [1, -1, -1], [0, -1, -1]])
+    probabilities = torch.tensor([[0.4, 0.6, 0], [0, 0, 0], [1, 0, 0], [1, 0, 0]])
+    loss = search_policy_loss(logits, slots, probabilities, torch.tensor([0.5, 0, 1, 0]))
+    expected = -0.5 * (0.4 * log(0.75) + 0.6 * log(0.25))
+    assert loss.tolist() == pytest.approx([expected, 0, 0, 0])
+    loss.sum().backward()
+    torch.testing.assert_close(logits.grad, torch.tensor([
+        [-0.175, 0, 0.175, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0],
+    ]))
+
+
+def test_search_policy_loss_accepts_a_batch_with_no_candidate_columns():
+    logits = torch.tensor([[0.0, -torch.inf], [2.0, 1.0]], requires_grad=True)
+    loss = search_policy_loss(logits, torch.empty(2, 0, dtype=torch.long), torch.empty(2, 0), torch.zeros(2))
+    assert loss.tolist() == [0, 0]
+    loss.sum().backward()
+    torch.testing.assert_close(logits.grad, torch.zeros_like(logits))
+
+
+@pytest.mark.parametrize("slots,probabilities,confidence", [
+    ((0, 0), (0.5, 0.5), 1),
+    ((-1,), (1,), 1),
+    ((1,), (0.5,), 1),
+    ((1, 2), (float("inf"), 0), 1),
+    ((1, 2), (-1, 2), 1),
+    ((1,), (1,), float("nan")),
+])
+def test_search_target_requires_valid_candidate_probabilities(slots, probabilities, confidence):
+    with pytest.raises(ValueError, match="[Ss]earch"):
+        SearchTarget(slots, probabilities, confidence)
+
+
+def test_alphazero_imitates_visits_over_every_legal_action_and_learns_rules_wdl():
+    logits = torch.tensor([
+        [0, log(2), log(3), -torch.inf],
+        [0, -torch.inf, -torch.inf, -torch.inf],
+    ], requires_grad=True)
+    wdl = torch.tensor([[-log(2), 0, log(2)], [log(4), 0, 0]], requires_grad=True)
+    slots = torch.tensor([[2, 0, -1], [0, -1, -1]])
+    target = torch.tensor([[0.75, 0.25, 0], [1, 0, 0]])
+    policy, outcome = alphazero_terms(logits, wdl, slots, target, torch.tensor([1, 2]))
+    assert policy.tolist() == pytest.approx([-0.75 * log(1 / 2) - 0.25 * log(1 / 6), 0])
+    assert outcome.tolist() == pytest.approx([log(3.5), log(6)])
+    (policy + outcome).sum().backward()
+    # The unvisited but legal middle move is discouraged via normalization.
+    assert logits.grad[0].tolist() == pytest.approx([1 / 6 - 0.25, 1 / 3, 1 / 2 - 0.75, 0])
+    assert logits.grad[1].tolist() == [0, 0, 0, 0]
+    assert wdl.grad[0].tolist() == pytest.approx([1 / 7, 2 / 7 - 1, 4 / 7])
+    assert wdl.grad[1].tolist() == pytest.approx([2 / 3, 1 / 6, 1 / 6 - 1])
+
+
+def test_alphazero_global_mean_is_independent_of_rank_padding():
+    logits = torch.tensor([0.5, -0.1, 0.3], requires_grad=True)
+    wdl = torch.tensor([0.0, 1.0, -1.0], requires_grad=True)
+    slots = torch.tensor([[0, -1], [1, 0], [2, -1]])
+    target = torch.tensor([[1, 0], [0.25, 0.75], [1, 0]])
+    outcome_classes = torch.tensor([0, 1, 2])
+
+    def loss(rows):
+        policy, outcome = alphazero_terms(
+            logits.expand(len(rows), -1), wdl.expand(len(rows), -1),
+            slots[rows], target[rows], outcome_classes[rows],
+        )
+        return policy + 0.6 * outcome
+
+    model_params = (logits, wdl)
+    full = torch.autograd.grad(loss([0, 1, 2]).mean(), model_params)
+    for shards in (([0, 1], [2]), ([0, 1, 2], [])):
+        local_gradients = []
+        for real_rows in shards:
+            padded_rows = [*real_rows, 0]
+            local_loss = loss(padded_rows)[:len(real_rows)].sum() * (len(shards) / 3)
+            local_gradients.append(torch.autograd.grad(local_loss, model_params))
+        for expected, shards_grad in zip(full, zip(*local_gradients, strict=True), strict=True):
+            torch.testing.assert_close(torch.stack(shards_grad).mean(dim=0), expected)
+
+
+def test_exact_alphazero_target_kl_excludes_entropy_but_not_unvisited_legal_mass():
+    logits = torch.tensor([[0., log(3), -torch.inf, -torch.inf], [0., log(2), 0., -torch.inf]], requires_grad=True)
+    slots = torch.tensor([[0, 1, -1], [0, 2, -1]])
+    target = torch.tensor([[.25, .75, 0.], [.5, .5, 0.]])
+    ce, _, kl = alphazero_terms(logits, torch.zeros(2, 3), slots, target, torch.ones(2, dtype=torch.long),
+                                include_target_kl=True)
+    assert ce[0] > 0
+    assert kl.tolist() == pytest.approx([0., log(2)], abs=1e-7)
+    assert not kl.requires_grad

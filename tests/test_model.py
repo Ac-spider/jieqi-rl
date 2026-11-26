@@ -278,3 +278,134 @@ def test_policy_checkpoint_loader_accepts_only_complete_legacy_or_current_states
         load_policy_state(model, {key: tensor for key, tensor in legacy.items() if key != "value.2.bias"})
     with pytest.raises(RuntimeError, match="unexpected_head"):
         load_policy_state(model, legacy | {"unexpected_head": torch.zeros(3)})
+
+
+def test_optional_action_q_is_mover_relative_and_matches_packed_policy_slots():
+    net = PolicyValueNet(replace(ModelConfig.small(), action_q_width=8))
+    red, black = position(), position(turn=1)
+    red.legal_actions = (1729, *red.legal_actions)
+    batch = encode_batch([red, black])
+    with torch.no_grad():
+        net.action_q.readout.weight.fill_(0.3)
+    packed_policy, shaped, wdl, packed = net(batch, include_action_q=True, include_outcome=True, packed_policy=True)
+    policy, dense_shaped, dense = net(batch, include_action_q=True)
+    assert packed.shape == packed_policy.shape == batch.legal_actions.shape
+    assert packed.dtype == torch.float32
+    assert wdl.shape == (2, 3)
+    assert packed.abs().max().item() <= 1.0
+    assert packed.count_nonzero() > 0
+    padding = batch.legal_actions == ACTIONS
+    assert (packed[padding] == 0).all()
+    assert (dense[~policy.isfinite()] == 0).all()
+    torch.testing.assert_close(dense_shaped, shaped)
+    torch.testing.assert_close(packed[0, 1:], packed[1, :-1])
+    torch.testing.assert_close(dense.gather(1, batch.legal_actions.masked_fill(padding, 0)), packed)
+    packed.sum().backward()
+    assert all(torch.isfinite(parameter.grad).all() for parameter in net.action_q.parameters())
+    assert net.action_q.readout.weight.grad.abs().sum() > 0
+
+
+def test_action_q_is_opt_in_and_legacy_checkpoints_start_with_neutral_values():
+    config = ModelConfig.small()
+    legacy = PolicyValueNet(config)
+    state = legacy.state_dict()
+    assert legacy.action_q is None
+    assert not any(key.startswith("action_q.") for key in state)
+    batch = encode_batch([position()])
+    with pytest.raises(ValueError, match="Action Q"):
+        legacy(batch, include_action_q=True)
+
+    upgraded = PolicyValueNet(replace(config, action_q_width=8))
+    assert load_policy_state(upgraded, state)
+    with torch.inference_mode():
+        policy, value, q = upgraded(batch, include_action_q=True)
+        old_policy, old_value = legacy(batch)
+    torch.testing.assert_close(policy, old_policy)
+    torch.testing.assert_close(value, old_value)
+    assert q.count_nonzero() == 0
+
+    upgraded_state = upgraded.state_dict()
+    q_key = "action_q.readout.bias"
+    upgraded_state[q_key] = torch.full_like(upgraded_state[q_key], -0.4)
+    assert load_policy_state(upgraded, upgraded_state)
+    with torch.inference_mode():
+        _, _, q = upgraded(batch, include_action_q=True, packed_policy=True)
+    torch.testing.assert_close(q, torch.full_like(q, torch.tanh(torch.tensor(-0.4)).item()))
+    with pytest.raises(RuntimeError, match="action_q"):
+        load_policy_state(upgraded, state | {q_key: upgraded_state[q_key]})
+    with pytest.raises(RuntimeError, match="action_q"):
+        load_policy_state(legacy, upgraded_state)
+    assert not load_policy_state(upgraded, {key: val for key, val in state.items() if not key.startswith("outcome.")})
+    assert upgraded.action_q.readout.bias.count_nonzero() == 0
+
+
+def test_critic_aux_outputs_follow_requested_heads_and_root_mover_view(monkeypatch):
+    config = replace(ModelConfig.small(), action_q_width=8, critic_aux=True)
+    net = PolicyValueNet(config)
+    batch = encode_batch([position(), position(turn=1)])
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        policy, shaped, outcome, action_q, tactical, material = net(
+            batch, packed_policy=True, include_outcome=True, include_action_q=True, include_critic_aux=True,
+        )
+    assert policy.shape == action_q.shape == batch.legal_actions.shape
+    assert shaped.shape == outcome.shape == tactical.shape == (2, 3)
+    assert material.shape == (2, 2)
+    assert tactical.dtype == material.dtype == torch.float32
+    torch.testing.assert_close(tactical, torch.zeros_like(tactical))
+    torch.testing.assert_close(material, torch.zeros_like(material))
+    loss = torch.nn.functional.binary_cross_entropy_with_logits(tactical, torch.zeros_like(tactical))
+    loss = loss + torch.nn.functional.smooth_l1_loss(material, torch.ones_like(material))
+    loss.backward()
+    assert net.critic_aux.tactical.weight.grad.abs().sum().item() > 0
+    assert net.critic_aux.material.weight.grad.abs().sum().item() > 0
+
+    with torch.no_grad():
+        net.critic_aux.tactical.weight.fill_(0.1)
+        net.critic_aux.material.weight.fill_(-0.2)
+        net.critic_aux.material.bias.copy_(torch.tensor([0.5, -0.25]))
+
+    def unexpected_policy(*args):
+        raise AssertionError("value-only forward computed policy")
+
+    monkeypatch.setattr(net, "_packed_policy", unexpected_policy)
+    monkeypatch.setattr(net, "_policy", unexpected_policy)
+    with torch.inference_mode():
+        old_outcome = net(batch, value_only=True, include_outcome=True)
+        outcome, tactical, material = net(batch, value_only=True, include_outcome=True, include_critic_aux=True)
+    torch.testing.assert_close(old_outcome, outcome)
+    torch.testing.assert_close(tactical[0], tactical[1])
+    torch.testing.assert_close(material[0], material[1])
+    assert material.abs().max().item() <= 1.0
+
+
+def test_load_policy_state_can_add_critic_aux_without_changing_saved_heads():
+    config = replace(ModelConfig.small(), action_q_width=8)
+    old = PolicyValueNet(config)
+    old_state = old.state_dict()
+    assert old.critic_aux is None
+    assert not any(name.startswith("critic_aux.") for name in old_state)
+    batch = encode_batch([position()])
+    with pytest.raises(ValueError, match="Critic auxiliary"):
+        old(batch, include_critic_aux=True)
+
+    upgraded = PolicyValueNet(replace(config, critic_aux=True))
+    with torch.no_grad():
+        upgraded.critic_aux.tactical.bias.fill_(2)
+        upgraded.critic_aux.material.bias.fill_(-2)
+    assert load_policy_state(upgraded, old_state)
+    with torch.inference_mode():
+        baseline = old(batch, include_outcome=True, include_action_q=True)
+        full = upgraded(batch, include_outcome=True, include_action_q=True, include_critic_aux=True)
+    for actual, expected in zip(full[:-2], baseline, strict=True):
+        torch.testing.assert_close(actual, expected)
+    assert full[-2].count_nonzero().item() == full[-1].count_nonzero().item() == 0
+
+    full_state = upgraded.state_dict()
+    key = "critic_aux.tactical.bias"
+    full_state[key] = torch.tensor([1.0, 2.0, 3.0])
+    assert load_policy_state(upgraded, full_state)
+    torch.testing.assert_close(upgraded.critic_aux.tactical.bias, full_state[key])
+    with pytest.raises(RuntimeError, match="critic_aux"):
+        load_policy_state(upgraded, old_state | {key: full_state[key]})
+    with pytest.raises(RuntimeError, match="critic_aux"):
+        load_policy_state(old, full_state)

@@ -13,9 +13,12 @@ from queue import Empty, SimpleQueue
 import random
 import re
 import subprocess
+from tempfile import NamedTemporaryFile
 from threading import Thread
 import time
 from typing import TYPE_CHECKING
+
+from .evaluation_metrics import percentile, summarize_game_diagnostics
 
 if TYPE_CHECKING:
     from .game import Observation
@@ -25,6 +28,7 @@ START_FEN = (
     "w R2A2C2P5N2B2r2a2c2p5n2b2 0 1"
 )
 UCI_MOVE = re.compile(r"([a-i][0-9][a-i][0-9])(?:[RNBACPrnbacpx]{1,2})?")
+_MCTS_MODES = {"puct", "gumbel"}
 
 
 class PlayerFault(RuntimeError):
@@ -202,24 +206,40 @@ class Settings:
     worlds: int = 16
     depth: int = 1
     device: str = "cpu"
+    mcts_simulations: int = 16
+    mcts_max_simulations: int | None = None
+    mcts_adaptive_margin: float = 0.15
+    mcts_batch_size: int = 64
+    mcts_cache_size: int = 4096
+    mcts_c_puct: float = 1.5
+    gumbel_candidates: int = 4
+    mcts_live_worlds: bool = False
+    mcts_tactical: bool = False
 
     def __post_init__(self) -> None:
         if min(self.pairs, self.movetime_ms, self.max_plies, self.candidates, self.worlds) < 1:
             raise ValueError("pairs, movetime, plies, candidates and worlds must be positive")
         if min(self.grace_ms, self.depth) < 0 or self.startup_timeout <= 0:
             raise ValueError("grace and depth must be nonnegative and startup timeout must be positive")
+        if min(self.mcts_simulations, self.mcts_batch_size, self.gumbel_candidates) < 1 or self.mcts_cache_size < 0:
+            raise ValueError("MCTS simulation, batch and candidate counts must be positive and cache must be nonnegative")
+        if self.mcts_max_simulations is not None and self.mcts_max_simulations < self.mcts_simulations:
+            raise ValueError("Maximum MCTS simulations must be at least the base simulation budget")
+        if not 0 <= self.mcts_adaptive_margin <= 2 or not math.isfinite(self.mcts_c_puct) or self.mcts_c_puct < 0:
+            raise ValueError("Invalid MCTS margin or PUCT exploration constant")
 
 
 class Competitor:
     def __init__(self, spec: str, settings: Settings):
         self.spec = spec
         self.settings = settings
+        self.checkpoint_iteration = None
         self.kind, separator, value = spec.partition(":")
         if self.kind == "random" and not separator:
             return
-        if not value or self.kind not in {"uci", "direct", "sample", "search"}:
+        if not value or self.kind not in {"uci", "direct", "sample", "search", "puct", "gumbel"}:
             raise ValueError(
-                f"invalid player {spec!r}; use random, uci:CONFIG, direct:CHECKPOINT, sample:CHECKPOINT or search:CHECKPOINT"
+                f"invalid player {spec!r}; use random, uci:CONFIG, or a direct, sample, search, puct or gumbel checkpoint"
             )
         if self.kind == "uci":
             self.engine = EngineConfig.load(Path(value))
@@ -232,17 +252,36 @@ class Competitor:
         from .model import ModelConfig, PolicyValueNet, evaluate_model, load_policy_state
 
         checkpoint = torch.load(value, map_location="cpu", weights_only=True)
+        iteration = checkpoint.get("iteration")
+        if type(iteration) is int and iteration >= 0:
+            self.checkpoint_iteration = iteration
         device = torch.device(settings.device)
         net = PolicyValueNet(ModelConfig(**checkpoint["model_config"]))
         has_outcome = load_policy_state(net, checkpoint["model"])
-        use_outcome = self.kind == "search"
+        use_outcome = self.kind in {"search", "puct", "gumbel"}
         if use_outcome and not has_outcome:
             raise ValueError(
                 f"{value}: search requires a rule-outcome value head. "
                 "Resume training to learn that head, or use direct or sample evaluation."
             )
         net.to(device).eval()
-        self.predict = lambda observations: evaluate_model(net, observations, device, true_outcome=use_outcome)
+        if self.kind in _MCTS_MODES:
+            from .model import encode_batch, expected_outcome
+
+            @torch.inference_mode()
+            def predict_compact(observations, *, policy=True):
+                batch = encode_batch(observations, device)
+                with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type in {"cuda", "npu"}):
+                    if not policy:
+                        wdl = net(batch, include_outcome=True, value_only=True)
+                        return None, expected_outcome(wdl).cpu().numpy()
+                    logits, _, wdl = net(batch, include_outcome=True, packed_policy=True)
+                joined = torch.cat((logits.float(), expected_outcome(wdl)[:, None]), dim=1).cpu().numpy()
+                return joined[:, :-1], joined[:, -1]
+
+            self.predict = predict_compact
+        else:
+            self.predict = lambda observations: evaluate_model(net, observations, device, true_outcome=use_outcome)
         # Pay one-time device and kernel start-up here, not on the clock of the first move.
         with Game(0) as game:
             self.predict([game.observe()])
@@ -269,6 +308,27 @@ class Competitor:
                 return rng.choices(obs.legal_actions, weights=weights)[0]
 
             yield sample
+        elif self.kind in _MCTS_MODES:
+            from .az_search import PUCTSearch
+
+            search = PUCTSearch(
+                self.predict, root_selection=self.kind, simulations=settings.mcts_simulations,
+                max_simulations=settings.mcts_max_simulations if self.kind == "gumbel" else None,
+                adaptive_margin=settings.mcts_adaptive_margin, prediction_cache_size=settings.mcts_cache_size,
+                c_puct=settings.mcts_c_puct, batch_size=settings.mcts_batch_size,
+                gumbel_candidates=settings.gumbel_candidates, gumbel_scale=0.0, rng=rng,
+            )
+
+            def best_action(obs, *, world_factory=None, tactical_factory=None):
+                root = search.evaluate(
+                    [obs], world_factories=[world_factory] if world_factory is not None else None,
+                    tactical_factories=[tactical_factory] if tactical_factory is not None else None,
+                )[0]
+                if root.selected_action is not None:
+                    return root.selected_action
+                return root.actions[max(range(len(root.actions)), key=lambda i: (root.visits[i], -root.actions[i]))]
+
+            yield best_action
         else:
             from .search import Search
 
@@ -277,6 +337,13 @@ class Competitor:
                 depth=settings.depth, rng=rng,
             )
             yield lambda obs: search.select([obs])[0]
+
+
+@dataclass(frozen=True)
+class TerminalBoard:
+    no_capture_plies: int
+    position_occurrences: int
+    material_lead_a: float
 
 
 @dataclass
@@ -290,6 +357,7 @@ class GameResult:
     moves: list[int] = field(default_factory=list)
     move_ms_a: list[float] = field(default_factory=list)
     move_ms_b: list[float] = field(default_factory=list)
+    terminal_board: TerminalBoard | None = None
 
 
 def game_match(
@@ -297,6 +365,7 @@ def game_match(
     policy_seeds: tuple[int, int],
 ) -> GameResult:
     from .game import Game
+    from .reward import true_material_lead
 
     report = GameResult(deal, a_color)
     with ExitStack() as stack:
@@ -317,7 +386,14 @@ def game_match(
             obs = game.observe()
             started = time.monotonic()
             try:
-                action = players[label](obs)
+                mover = a if label == "a" else b
+                if mover.kind in _MCTS_MODES:
+                    action = players[label](
+                        obs, world_factory=game.redeal if settings.mcts_live_worlds or settings.mcts_tactical else None,
+                        tactical_factory=game.tactical_outcomes if settings.mcts_tactical else None,
+                    )
+                else:
+                    action = players[label](obs)
                 elapsed = (time.monotonic() - started) * 1000
                 if elapsed > settings.movetime_ms + settings.grace_ms:
                     raise PlayerFault("timeout", f"move took {elapsed:.1f} ms")
@@ -330,22 +406,17 @@ def game_match(
             history.append(elapsed)
             game.step(action)
             report.moves.append(action)
-        report.score = (1 + game.outcome * (1 if a_color == 0 else -1)) / 2
+        terminal = game.observe()
+        a_sign = 1 if a_color == 0 else -1
+        report.score = (1 + game.outcome * a_sign) / 2
+        report.terminal_board = TerminalBoard(
+            terminal.no_capture_plies, terminal.position_occurrences, a_sign * true_material_lead(game.truth),
+        )
     return report
 
 
 def _wdl(scores: list[float]) -> dict[str, int]:
     return {"wins": scores.count(1), "draws": scores.count(0.5), "losses": scores.count(0)}
-
-
-def _percentile(values: list[float], probability: float) -> float:
-    if not values:
-        raise ValueError("cannot take the percentile of empty data")
-    ordered = sorted(values)
-    idx = (len(ordered) - 1) * probability
-    lower = int(idx)
-    upper = min(lower + 1, len(ordered) - 1)
-    return ordered[lower] + (idx - lower) * (ordered[upper] - ordered[lower])
 
 
 def summarize(pairs: list[tuple[GameResult, GameResult]]) -> dict:
@@ -359,7 +430,7 @@ def summarize(pairs: list[tuple[GameResult, GameResult]]) -> dict:
     if len(set(clean_pairs)) > 1:
         rng = random.Random(981655)
         replicates = [sum(rng.choices(clean_pairs, k=len(clean_pairs))) / len(clean_pairs) for _ in range(4000)]
-        interval = [_percentile(replicates, q) for q in (0.025, 0.975)]
+        interval = [percentile(replicates, q) for q in (0.025, 0.975)]
     faults = [
         (game.fault_player, game.reason) for game in records if game.fault_player
     ]
@@ -381,16 +452,28 @@ def summarize(pairs: list[tuple[GameResult, GameResult]]) -> dict:
             for label in ("a", "b")
         },
         "ply_limits": sum(game.reason == "ply_limit" for game in records),
+        "game_diagnostics": summarize_game_diagnostics([
+            {"score": game.score, "moves": game.moves,
+             "terminal_board": asdict(game.terminal_board) if game.terminal_board is not None else None}
+            for game in records
+        ]),
         "latency_ms": {
             label: (
-                {"p50": _percentile(values, 0.5), "p95": _percentile(values, 0.95)}
+                {"p50": percentile(values, 0.5), "p95": percentile(values, 0.95)}
                 if values else None
             ) for label, values in move_times.items()
         },
     }
 
 
-def evaluate(a: Competitor, b: Competitor, settings: Settings) -> dict:
+def evaluate(a: Competitor, b: Competitor, settings: Settings, *, checkpoint_iteration: int | None = None) -> dict:
+    if checkpoint_iteration is not None and (
+        type(checkpoint_iteration) is not int or checkpoint_iteration < 0 or a.kind in {"uci", "random"}
+        or a.checkpoint_iteration is not None and a.checkpoint_iteration != checkpoint_iteration
+    ):
+        raise ValueError("Checkpoint iteration must label player A's model and match embedded provenance when present")
+    if checkpoint_iteration is None:
+        checkpoint_iteration = a.checkpoint_iteration
     rng = random.Random(settings.seed)
     pairs = []
     for _ in range(settings.pairs):
@@ -399,9 +482,18 @@ def evaluate(a: Competitor, b: Competitor, settings: Settings) -> dict:
         red = game_match(deal, 0, a, b, settings, policy_seeds)
         black = game_match(deal, 1, a, b, settings, policy_seeds)
         pairs.append((red, black))
+    report_settings = asdict(settings)
+    if checkpoint_iteration is not None:
+        report_settings["checkpoint_iteration"] = checkpoint_iteration
+    mcts_players = {side: {"root_selection": player.kind, "root_noise": False,
+                           "max_simulations": (settings.mcts_max_simulations or settings.mcts_simulations)
+                           if player.kind == "gumbel" else settings.mcts_simulations}
+                    for side, player in (("a", a), ("b", b)) if player.kind in _MCTS_MODES}
+    if mcts_players:
+        report_settings["mcts_players"] = mcts_players
     return {
         "players": {"a": a.spec, "b": b.spec},
-        "settings": asdict(settings),
+        "settings": report_settings,
         "summary": summarize(pairs),
         "games": [asdict(game) for pair in pairs for game in pair],
     }
@@ -409,7 +501,7 @@ def evaluate(a: Competitor, b: Competitor, settings: Settings) -> dict:
 
 def add_eval_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
-        "--a", required=True, help="random, direct:CHECKPOINT, sample:CHECKPOINT, search:CHECKPOINT, or uci:CONFIG",
+        "--a", required=True, help="random, uci:CONFIG, or direct/sample/search/puct/gumbel:CHECKPOINT",
     )
     parser.add_argument("--b", required=True, help="competitor using the same format as --a")
     parser.add_argument("--out", type=Path, help="write complete paired game records and summary as JSON")
@@ -423,15 +515,40 @@ def add_eval_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--worlds", type=int, default=Settings.worlds)
     parser.add_argument("--depth", type=int, default=Settings.depth, help="simulated half-moves after the candidate")
     parser.add_argument("--device", default=Settings.device)
+    parser.add_argument("--mcts-simulations", type=int, default=Settings.mcts_simulations)
+    parser.add_argument("--mcts-max-simulations", type=int, help="optional adaptive Gumbel simulation ceiling")
+    parser.add_argument("--mcts-adaptive-margin", type=float, default=Settings.mcts_adaptive_margin)
+    parser.add_argument("--mcts-batch-size", type=int, default=Settings.mcts_batch_size)
+    parser.add_argument("--mcts-cache-size", type=int, default=Settings.mcts_cache_size)
+    parser.add_argument("--mcts-c-puct", type=float, default=Settings.mcts_c_puct)
+    parser.add_argument("--gumbel-candidates", type=int, default=Settings.gumbel_candidates)
+    parser.add_argument("--mcts-live-worlds", action="store_true", help="resample through the live public rules ledger")
+    parser.add_argument("--mcts-tactical", action="store_true", help="include exact one-move tactical proofs from the referee")
+    parser.add_argument("--checkpoint-iteration", type=int, help="known player A snapshot iteration if not embedded")
+
+
+def write_report(path: Path, report: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stream = NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False,
+    )
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            json.dump(report, stream, indent=2)
+            stream.write("\n")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def run_eval(args: argparse.Namespace) -> int:
     fields = Settings.__dataclass_fields__
     settings = Settings(**{key: getattr(args, key) for key in fields})
-    report = evaluate(Competitor(args.a, settings), Competitor(args.b, settings), settings)
+    report = evaluate(Competitor(args.a, settings), Competitor(args.b, settings), settings,
+                      checkpoint_iteration=args.checkpoint_iteration)
     if args.out:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        write_report(args.out, report)
     print(json.dumps(report["summary"], indent=2))
     return 0 if report["summary"]["completed_pairs"] == settings.pairs else 1
 

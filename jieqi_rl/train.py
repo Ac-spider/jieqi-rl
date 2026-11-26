@@ -1,13 +1,14 @@
-"""Synchronous PPO with frozen league opponents, shaped advantages and DDP support."""
+"""Distributed Jieqi self-play with PPO or AlphaZero-style search training."""
 
 import argparse
 import json
+import math
 import os
 import random
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from itertools import islice
 from pathlib import Path
 
@@ -16,29 +17,46 @@ import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 
+from .az_search import PUCTSearch
+from .critic_labels import CriticTrace, visible_material
 from .diagnostics import POLICY_TOTALS, WDL_TOTALS, policy_rows, summarize_policy, summarize_wdl, wdl_totals
 from .game import Game
 from .league import Snapshot, choose_snapshots
-from .model import ModelConfig, PolicyValueNet, collate, encode_observation, expected_outcome, load_policy_state
-from .ppo import Decision, Sample, episode_samples, ppo_terms
+from .model import ACTIONS, ModelConfig, PolicyValueNet, collate, encode_observation, expected_outcome, load_policy_state
+from .parallel_search import ParallelPUCTSearch
+from .ppo import Decision, Sample, action_q_loss, alphazero_terms, episode_samples, ppo_terms, search_policy_loss
 from .reward import FULL_MATERIAL, RewardConfig, annealed, material_potential, true_material_lead
-from .rollout_batch import RolloutBatch
+from .rollout_batch import AlphaZeroRollout, RolloutBatch, alphazero_episode_samples
 from .search import Search
+from .search_targets import SearchTargetSampler
 
 # Per-rank collection statistics, summed across ranks before they are reported.
-ROLLOUT_PHASES = ("observe", "policy", "search", "move", "targets")
+ROLLOUT_PHASES = ("observe", "policy", "search", "search_targets", "move", "targets")
 POLICY_PHASES = ("all", "opening", "middle", "late")
 GAME_LENGTH_LIMIT = 2560
 GAME_DIAGNOSTIC_COUNTS = ("material_lead_wins", "material_lead_draws", "material_lead_losses",
                           "draw_at_no_capture_limit", "draw_at_repeated_position")
+SEARCH_TARGET_STATS = ("search_target_roots", "search_target_labels", "search_target_confidence_sum",
+                       "search_target_margin_sum")
+AZ_STATS = ("az_root_count", "az_root_entropy", "az_root_top_share", "az_visited_moves", "az_value_shift",
+            "az_target_entropy", "az_target_top_share", "az_simulations", "az_forced_roots", "az_proven_roots",
+            "az_network_batches", "az_network_rows", "az_cache_hits", "az_reanalyzed", "az_historical_policy")
+GUMBEL_STATS = (
+    "roots", "candidates", "legal_actions", "initial_worlds", "finalist_roots", "finalist_worlds",
+    "finalist_delta", "finalist_spread_roots", "finalist_delta_std", "finalist_world_wins", "finalist_world_losses",
+    "cutoff_split_checks", "cutoff_split_reversals",
+)
+ACTOR_STATS = ("external_actor_shards", "external_actor_games", "external_actor_decisions")
 STATS = (
     "learner_decisions", "plies", "red_wins", "draws", "black_wins",
     "self_play_games", "historical_opponent_games", "search_opponent_games",
     "search_opponent_wins", "search_opponent_draws", "search_opponent_losses",
     "utility_sum", "utility_squares", "residual_sum", "residual_squares", "draw_lead_sum",
-) + tuple(f"rollout_seconds_{phase}" for phase in ROLLOUT_PHASES) + GAME_DIAGNOSTIC_COUNTS + tuple(
+) + tuple(f"rollout_seconds_{phase}" for phase in ROLLOUT_PHASES) + GAME_DIAGNOSTIC_COUNTS + SEARCH_TARGET_STATS + AZ_STATS + ACTOR_STATS + tuple(
     f"policy/{phase}/{field}" for phase in POLICY_PHASES for field in POLICY_TOTALS
-) + tuple(f"wdl/{field}" for field in WDL_TOTALS) + tuple(f"length/{plies}" for plies in range(GAME_LENGTH_LIMIT + 1))
+) + tuple(f"wdl/{field}" for field in WDL_TOTALS) + tuple(f"length/{plies}" for plies in range(GAME_LENGTH_LIMIT + 1)) + tuple(
+    f"gumbel/{name}" for name in GUMBEL_STATS
+)
 DEFAULT_REWARD_SETTINGS = dict(shaping=1.0, draw_margin=1.0, draw_reward=0.0, material_iterations=100)
 STRICT_REWARD_SETTINGS = dict(shaping=0.0, draw_margin=0.0, draw_reward=0.0, material_iterations=0)
 
@@ -98,6 +116,8 @@ class Episode:
     search: bool
     decisions: tuple[list[Decision], list[Decision]] = field(default_factory=lambda: ([], []))
     plies: int = 0
+    critic_trace: CriticTrace | None = None
+    critic_decision_plies: tuple[list[int], list[int]] = field(default_factory=lambda: ([], []))
 
     @property
     def learner_turn(self) -> bool:
@@ -111,6 +131,8 @@ def atomic_save(payload, path: Path):
 
 
 def resolve_reward_settings(args, checkpoint):
+    if getattr(args, "algorithm", "ppo") == "alphazero":
+        return STRICT_REWARD_SETTINGS.copy()
     if checkpoint is None:
         inherited = DEFAULT_REWARD_SETTINGS
     else:
@@ -121,24 +143,62 @@ def resolve_reward_settings(args, checkpoint):
     }
 
 
-def save_training_state(path, model, optimizer, iteration, pool, seed, reward_settings):
+def save_training_state(path, model, optimizer, iteration, pool, seed, reward_settings, algorithm="ppo",
+                        az_root_selection="puct"):
     atomic_save(dict(
         model_config=asdict(model.config), model=model.state_dict(), optimizer=optimizer.state_dict(),
         iteration=iteration, league=[asdict(item) for item in pool], seed=seed, reward_settings=reward_settings,
+        algorithm=algorithm, az_root_selection=az_root_selection if algorithm == "alphazero" else None,
     ), path)
 
 
-def restore_optimizer(optimizer, state, model, had_outcome):
-    if not had_outcome:
-        # Legacy weights kept their parameter order; the added outcome head has no Adam moments yet.
+def restore_optimizer(
+    optimizer, state, model, had_outcome, *, had_action_q=True, had_critic_aux=True, mapped_checkpoint=False,
+):
+    missing = tuple(prefix for prefix, present in (
+        ("outcome.", had_outcome), ("action_q.", had_action_q), ("critic_aux.", had_critic_aux),
+    ) if not present)
+    if missing and any(name.startswith(missing) for name, _ in model.named_parameters()):
+        # Map old position IDs to the retained named parameters, even if a new
+        # head was inserted before another head that already has moments.
         current, = optimizer.state_dict()["param_groups"]
         old, = state["param_groups"]
-        added = len(list(model.outcome.parameters()))
-        params = current["params"]
-        if old["params"] != params[:-added]:
+        param_group, = optimizer.param_groups
+        names = {id(parameter): name for name, parameter in model.named_parameters()}
+        retained = [
+            key for key, parameter in zip(current["params"], param_group["params"], strict=True)
+            if not names[id(parameter)].startswith(missing)
+        ]
+        if len(old["params"]) != len(retained) or not set(state["state"]).issubset(old["params"]):
             raise ValueError("The legacy optimizer parameter layout is incompatible")
-        state = dict(state, param_groups=[dict(old, params=params)])
+        known_ids = dict(zip(old["params"], retained, strict=True))
+        state = dict(state, state={known_ids[key]: entry for key, entry in state["state"].items()},
+                     param_groups=[dict(old, params=current["params"])])
     optimizer.load_state_dict(state)
+    if mapped_checkpoint:
+        # AdamW can keep its step counter on the CPU even for a device model.
+        # Release every mapped optimizer tensor before replacing last.pt.
+        for entry in optimizer.state.values():
+            for name, value in entry.items():
+                if torch.is_tensor(value) and value.device.type == "cpu":
+                    entry[name] = value.clone()
+
+
+def sample_legal_slots(logits, legal):
+    """Draw from the categorical policy by maximizing Gumbel-perturbed legal logits."""
+    limits = torch.finfo(logits.dtype)
+    uniform = torch.rand_like(logits).clamp_(limits.tiny, 1 - limits.eps)
+    scores = (logits - (-uniform.log()).log()).masked_fill(~legal, -torch.inf)
+    best, slots = scores.max(dim=1)
+    valid = best.isfinite() & (logits.isfinite() | ~legal).all(dim=1)
+    # Carry failed rows through the same host transfer as successful samples.
+    return slots, slots.masked_fill(~valid, -1)
+
+
+def action_at_slot(row, slot):
+    if not 0 <= slot < len(row.legal_actions):
+        raise FloatingPointError(f"invalid packed policy sample: slot {slot}, {len(row.legal_actions)} legal moves")
+    return int(row.legal_actions[slot])
 
 
 class Actor:
@@ -147,12 +207,22 @@ class Actor:
         self.runtime = runtime
         self.batch_size = batch_size
         self.policy_statistics = torch.zeros((len(POLICY_PHASES), len(POLICY_TOTALS)), device=runtime.device)
+        self.root_outcomes = []
 
     def _chunks(self, observations):
         for start in range(0, len(observations), self.batch_size):
             group = observations[start : start + self.batch_size]
             rows = [encode_observation(observation) for observation in group]
             yield group, rows, collate(rows, self.runtime.device)
+
+    def _record_policy(self, logits, legal, elapsed_plies):
+        policy = torch.distributions.Categorical(logits=logits, validate_args=False)
+        per_move = policy_rows(policy, legal)
+        phases = (None, elapsed_plies < 40, (elapsed_plies >= 40) & (elapsed_plies < 120), elapsed_plies >= 120)
+        for index, mask in enumerate(phases):
+            selected = per_move if mask is None else per_move.masked_fill(~mask[:, None], 0)
+            self.policy_statistics[index] += selected.sum(0)
+        return policy
 
     @torch.inference_mode()
     def sample(self, observations, reward: RewardConfig = RewardConfig()) -> list[Decision]:
@@ -161,22 +231,17 @@ class Actor:
         for group, rows, batch in self._chunks(observations):
             with self.runtime.amp():
                 logits, wdl, true_wdl = self.model(batch, packed_policy=True, include_outcome=True)
-            policy = torch.distributions.Categorical(logits=logits.float(), validate_args=False)
-            slots = policy.sample()
-            actions = batch.legal_actions.gather(1, slots[:, None]).squeeze(1)
-            per_move = policy_rows(policy, torch.isfinite(logits))
-            elapsed_plies = batch.global_features[:, -1] * 128
-            phases = (None, elapsed_plies < 40, (elapsed_plies >= 40) & (elapsed_plies < 120), elapsed_plies >= 120)
-            for index, mask in enumerate(phases):
-                selected = per_move if mask is None else per_move.masked_fill(~mask[:, None], 0)
-                self.policy_statistics[index] += selected.sum(0)
-            statistics = torch.cat((torch.stack((actions.float(), policy.log_prob(slots),
+            logits = logits.float()
+            legal = batch.legal_actions < ACTIONS
+            slots, checked_slots = sample_legal_slots(logits, legal)
+            policy = self._record_policy(logits, legal, batch.global_features[:, -1] * 128)
+            statistics = torch.cat((torch.stack((checked_slots.float(), policy.log_prob(slots),
                                                   expected_outcome(wdl, reward.draw)), -1),
                                     true_wdl.float().log_softmax(-1)), -1)
-            for observation, row, (action, log_prob, value, win, draw, loss) in zip(
+            for observation, row, (slot, log_prob, value, win, draw, loss) in zip(
                 group, rows, statistics.tolist(), strict=True,
             ):
-                decisions.append(Decision(row, int(action), log_prob, value, material_potential(observation),
+                decisions.append(Decision(row, action_at_slot(row, int(slot)), log_prob, value, material_potential(observation),
                                           (win, draw, loss)))
         return decisions
 
@@ -184,48 +249,172 @@ class Actor:
     def act(self, observations) -> list[int]:
         """Sample moves for a frozen opponent."""
         actions = []
-        for _, _, batch in self._chunks(observations):
+        for _, rows, batch in self._chunks(observations):
             with self.runtime.amp():
                 logits, _ = self.model(batch, packed_policy=True)
-            slots = torch.distributions.Categorical(logits=logits.float(), validate_args=False).sample()
-            actions.extend(batch.legal_actions.gather(1, slots[:, None]).squeeze(1).tolist())
+            _, checked_slots = sample_legal_slots(logits.float(), batch.legal_actions < ACTIONS)
+            actions.extend(action_at_slot(row, slot) for row, slot in zip(rows, checked_slots.tolist(), strict=True))
         return actions
 
     @torch.inference_mode()
-    def search_predictions(self, observations, *, policy=True):
+    def search_predictions(self, observations, *, policy=True, record_root=False, action_q_bias=0.):
+        rows = [encode_observation(view) for view in observations]
+        return self.encoded_search_predictions(rows, policy=policy, record_root=record_root, action_q_bias=action_q_bias)
+
+    @torch.inference_mode()
+    def encoded_search_predictions(self, rows, *, policy=True, record_root=False, action_q_bias=0.):
         logits, values = [], []
-        for _, _, batch in self._chunks(observations):
+        for start in range(0, len(rows), self.batch_size):
+            batch = collate(rows[start : start + self.batch_size], self.runtime.device)
             with self.runtime.amp():
-                if policy:
+                if policy and action_q_bias and self.model.action_q is not None:
+                    moves, _, wdl, q = self.model(batch, include_outcome=True, packed_policy=True, include_action_q=True)
+                    moves = moves.float() + action_q_bias * q.float()
+                elif policy:
                     moves, _, wdl = self.model(batch, include_outcome=True, packed_policy=True)
                 else:
                     wdl = self.model(batch, include_outcome=True, value_only=True)
-            if policy:
-                logits.append(moves.float().cpu().numpy())
-            values.append(expected_outcome(wdl).cpu().numpy())
+            value = expected_outcome(wdl)
+            if not policy:
+                values.append(value.cpu().numpy())
+                continue
+            moves = moves.float()
+            predictions = [moves, value[:, None]]
+            if record_root:
+                self._record_policy(moves, batch.legal_actions < ACTIONS, batch.global_features[:, -1] * 128)
+                predictions.append(wdl.float().log_softmax(-1))
+            # One device synchronization for the packed policy, value and optional root diagnostics.
+            packed = torch.cat(predictions, dim=1).cpu().numpy()
+            width = moves.shape[1]
+            logits.append(packed[:, :width])
+            values.append(packed[:, width])
+            if record_root:
+                self.root_outcomes.extend(map(tuple, packed[:, width + 1:].tolist()))
         if not policy:
             return None, np.concatenate(values)
         width = max(batch.shape[1] for batch in logits)
-        joined = np.full((len(observations), width), -np.inf, dtype=np.float32)
+        joined = np.full((len(rows), width), -np.inf, dtype=np.float32)
         offset = 0
         for batch in logits:
             joined[offset : offset + len(batch), :batch.shape[1]] = batch
             offset += len(batch)
         return joined, np.concatenate(values)
 
+    def root_predictions(self, observations, *, policy=True, action_q_bias=0.):
+        return self.search_predictions(observations, policy=policy, record_root=True, action_q_bias=action_q_bias)
 
-def collect(model, config, pool, output, args, runtime, iteration, reward: RewardConfig):
+
+@dataclass(frozen=True)
+class FrozenOpponent:
+    actor: Actor
+    has_rules_value: bool
+
+
+class OpponentCache:
+    """Keep frozen snapshot actors resident between rounds on this rank."""
+
+    def __init__(self, capacity, config, output, runtime, batch_size):
+        self.capacity = capacity
+        self.config = config
+        self.output = output
+        self.runtime = runtime
+        self.batch_size = batch_size
+        self._entries = OrderedDict()
+
+    def for_round(self, snapshots):
+        required = {snapshot.iteration: snapshot for snapshot in snapshots}
+        missing = sum(iteration not in self._entries for iteration in required)
+        limit = max(self.capacity, len(required))
+        for iteration in tuple(self._entries):
+            if len(self._entries) + missing <= limit:
+                break
+            if iteration not in required:
+                del self._entries[iteration]
+
+        opponents = {}
+        for iteration, snapshot in required.items():
+            entry = self._entries.get(iteration)
+            if entry is None:
+                # A cache miss must leave the same policy-sampling RNG as a hit.
+                with torch.random.fork_rng(devices=[]):
+                    frozen = PolicyValueNet(self.config)
+                    # League snapshots are immutable torch.save ZIP files. load_state_dict
+                    # copies the mapped CPU weights into model parameters before transfer.
+                    payload = torch.load(self.output / snapshot.filename, map_location="cpu",
+                                         weights_only=True, mmap=True)
+                    has_rules_value = load_policy_state(frozen, payload["model"])
+                    del payload
+                entry = FrozenOpponent(Actor(frozen.requires_grad_(False).to(self.runtime.device),
+                                             self.runtime, self.batch_size),
+                                       has_rules_value)
+            opponents[iteration] = entry
+            if self.capacity:
+                self._entries[iteration] = entry
+                self._entries.move_to_end(iteration)
+        return opponents
+
+    def finish_round(self):
+        # A round may require two opponents even if the requested retention is one.
+        while len(self._entries) > self.capacity:
+            self._entries.popitem(last=False)
+
+
+def puct_search(actor, args, rng, *, learner=False, reanalysis=False):
+    def root_predictions(views, *, policy=True):
+        return actor.search_predictions(views, policy=policy, record_root=learner,
+                                        action_q_bias=args.az_q_bias)
+
+    search = PUCTSearch(
+        actor.search_predictions, simulations=args.az_reanalysis_simulations if reanalysis else args.az_simulations,
+        max_simulations=None if reanalysis else args.az_max_simulations,
+        adaptive_margin=args.az_adaptive_margin, prediction_cache_size=args.az_prediction_cache_size,
+        paired_diagnostics=learner and not reanalysis,
+        c_puct=args.az_c_puct,
+        batch_size=args.inference_batch, dirichlet_alpha=args.az_dirichlet_alpha,
+        dirichlet_fraction=args.az_dirichlet_fraction if learner else 0., rng=rng,
+        root_evaluator=root_predictions if learner or args.az_q_bias else None,
+        root_selection=args.az_root_selection,
+        gumbel_candidates=args.az_reanalysis_candidates if reanalysis else args.az_gumbel_candidates,
+        gumbel_scale=args.az_gumbel_scale if learner else 0., gumbel_c_scale=args.az_gumbel_c_scale,
+    )
+    workers = getattr(args, "search_cpu_workers", 1)
+    if not learner or reanalysis or workers == 1:
+        return search
+
+    def encoded_predictions(rows, *, policy=True, record_root=False):
+        return actor.encoded_search_predictions(rows, policy=policy, record_root=record_root,
+                                                action_q_bias=args.az_q_bias if record_root else 0.)
+
+    return ParallelPUCTSearch(search, encoded_predictions, workers=workers, seed=rng.getrandbits(64))
+
+
+def collect(model, config, pool, output, args, runtime, iteration, reward: RewardConfig, *, opponent_cache=None,
+            reanalysis_pool=None):
     rng = random.Random(f"league/{args.seed}/{iteration}/{runtime.rank}")
     deal_rng = random.Random(f"deal/{args.seed}/{iteration}/{runtime.rank}")
     learner = Actor(model, runtime, args.inference_batch)
-    opponents = {}
-    outcome_snapshots = set()
+    az = getattr(args, "algorithm", "ppo") == "alphazero"
+    az_rollout = None
+    search_policy = None
+    if az:
+        prefix = f"{args.seed}/{iteration}/{runtime.rank}"
+        search_policy = puct_search(learner, args, random.Random(f"puct/{prefix}"), learner=True)
+        az_rollout = AlphaZeroRollout(
+            search_policy, track_action_q=args.az_q_weight > 0,
+            opening_plies=args.az_opening_plies, temperature=args.az_temperature,
+            rng=random.Random(f"az-moves/{prefix}"),
+        )
+    if opponent_cache is None:
+        opponent_cache = OpponentCache(0, config, output, runtime, args.inference_batch)
     searchers = {}
     episodes = []
     scores = {snapshot.iteration: [0, 0, 0] for snapshot in pool}
     recent, older = choose_snapshots(pool, rng, args.prioritized) if pool else (None, None)
     search_fraction = args.search_fraction if iteration >= args.search_start else 0
+    teacher = (SearchTargetSampler(args, iteration, runtime.rank)
+               if not az and args.search_targets_per_rank and iteration >= args.search_start else None)
     try:
+        plans = []
         for _ in range(args.games_per_rank):
             draw = rng.random()
             search = False
@@ -237,17 +426,13 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
                 snapshot = recent
             else:
                 snapshot = None
-            if snapshot is not None and snapshot.iteration not in opponents:
-                frozen = PolicyValueNet(config)
-                payload = torch.load(output / snapshot.filename, map_location="cpu", weights_only=True)
-                if load_policy_state(frozen, payload["model"]):
-                    outcome_snapshots.add(snapshot.iteration)
-                del payload
-                opponents[snapshot.iteration] = Actor(frozen.to(runtime.device), runtime, args.inference_batch)
-            episodes.append(Episode(
-                Game(deal_rng.getrandbits(64)), snapshot.iteration if snapshot else None,
-                rng.randrange(2), search and snapshot is not None and snapshot.iteration in outcome_snapshots,
-            ))
+            plans.append((snapshot, deal_rng.getrandbits(64), rng.randrange(2), search))
+        opponents = opponent_cache.for_round(snapshot for snapshot, *_ in plans if snapshot is not None)
+        for snapshot, seed, learner_color, search in plans:
+            opponent = snapshot.iteration if snapshot is not None else None
+            use_search = search and opponent is not None and opponents[opponent].has_rules_value
+            trace = CriticTrace() if az and config.critic_aux else None
+            episodes.append(Episode(Game(seed), opponent, learner_color, use_search, critic_trace=trace))
 
         # The referee holds the GIL for most of a ply, so games advance in a plain loop.
         capacity = args.active_games_per_rank or args.games_per_rank
@@ -267,24 +452,72 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
                     opponent_batches[episode.opponent, episode.search].append(index)
             actions = [None] * len(active)
             started = time.monotonic()
-            decisions = learner.sample([observations[index] for index in learner_batch], reward)
-            stats["rollout_seconds_policy"] += time.monotonic() - started
+            views = [observations[index] for index in learner_batch]
+            if az_rollout is None:
+                decisions = learner.sample(views, reward)
+                stats["rollout_seconds_policy"] += time.monotonic() - started
+            else:
+                games = [active[index].game for index in learner_batch]
+                decisions, root_visits = az_rollout.sample_with_visits(
+                    views, world_factories=[game.redeal for game in games],
+                    tactical_factories=[game.tactical_outcomes for game in games] if args.az_tactical else None,
+                )
+                decisions = [replace(decision, outcome_log_probs=outcome, potential=material_potential(view))
+                             for decision, outcome, view in zip(decisions, learner.root_outcomes, views, strict=True)]
+                learner.root_outcomes.clear()
+                stats["az_network_batches"] += search_policy.last_network_batches
+                stats["az_network_rows"] += search_policy.last_network_rows
+                stats["az_cache_hits"] += search_policy.last_cache_hits
+                for quality in search_policy.last_quality:
+                    accumulate_gumbel_quality(stats, quality)
+                for decision, visits, view, episode_index in zip(decisions, root_visits, views, learner_batch, strict=True):
+                    total = sum(visits)
+                    weights = [count / total for count in visits if count]
+                    target = decision.search_target.probabilities
+                    stats["az_root_count"] += 1
+                    stats["az_simulations"] += total
+                    if not total:
+                        stats["az_forced_roots" if len(view.legal_actions) == 1 else "az_proven_roots"] += 1
+                    stats["az_root_entropy"] -= sum(weight * math.log(weight) for weight in weights)
+                    stats["az_root_top_share"] += max(weights, default=0.)
+                    stats["az_visited_moves"] += len(weights)
+                    stats["az_target_entropy"] -= sum(weight * math.log(weight) for weight in target if weight)
+                    stats["az_target_top_share"] += max(target)
+                    if reanalysis_pool is not None and total and active[episode_index].opponent is None:
+                        reanalysis_pool.consider(view, decision, visits)
+                stats["rollout_seconds_search"] += time.monotonic() - started
             for index, decision in zip(learner_batch, decisions, strict=True):
                 actions[index] = decision.action
-                active[index].decisions[observations[index].turn].append(decision)
+                observation = observations[index]
+                episode = active[index]
+                episode.decisions[observation.turn].append(decision)
+                if episode.critic_trace is not None:
+                    episode.critic_decision_plies[observation.turn].append(episode.plies)
+                if teacher is not None:
+                    teacher.consider(observation, decision)
             for (opponent, uses_search), indices in opponent_batches.items():
-                actor = opponents[opponent]
+                actor = opponents[opponent].actor
                 batch = [observations[index] for index in indices]
                 started = time.monotonic()
                 if uses_search:
                     if opponent not in searchers:
-                        searchers[opponent] = Search(
+                        search_rng = random.Random(rng.getrandbits(64))
+                        searchers[opponent] = puct_search(actor, args, search_rng) if az else Search(
                             compact_evaluator=actor.search_predictions, candidates=args.search_candidates,
-                            worlds=args.search_worlds,
-                            depth=args.search_depth, batch_size=args.inference_batch,
-                            rng=random.Random(rng.getrandbits(64)), deterministic=False,
+                            worlds=args.search_worlds, depth=args.search_depth, batch_size=args.inference_batch,
+                            rng=search_rng, deterministic=False,
                         )
-                    chosen = searchers[opponent].select(batch)
+                    searcher = searchers[opponent]
+                    if az:
+                        games = [active[index].game for index in indices]
+                        roots = searcher.evaluate(batch, world_factories=[game.redeal for game in games],
+                                                  tactical_factories=[game.tactical_outcomes for game in games]
+                                                  if args.az_tactical else None)
+                        chosen = [root.selected_action if root.selected_action is not None else
+                                  root.actions[max(range(len(root.visits)), key=root.visits.__getitem__)]
+                                  for root in roots]
+                    else:
+                        chosen = searcher.select(batch)
                     stats["rollout_seconds_search"] += time.monotonic() - started
                 else:
                     chosen = actor.act(batch)
@@ -292,7 +525,9 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
                 for index, action in zip(indices, chosen, strict=True):
                     actions[index] = action
             started = time.monotonic()
-            for episode, action in zip(active, actions, strict=True):
+            for episode, observation, action in zip(active, observations, actions, strict=True):
+                if episode.critic_trace is not None:
+                    episode.critic_trace.record(visible_material(observation.board), captured=observation.board[action % 90])
                 episode.game.step(action)
                 episode.plies += 1
             stats["rollout_seconds_move"] += time.monotonic() - started
@@ -300,6 +535,10 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
             active = [episode for episode in active if episode.game.outcome is None]
             active.extend(islice(pending, capacity - len(active)))
 
+        if teacher is not None:
+            started = time.monotonic()
+            stats.update(zip(SEARCH_TARGET_STATS, teacher.annotate(learner.search_predictions, args), strict=True))
+            stats["rollout_seconds_search_targets"] = time.monotonic() - started
         started = time.monotonic()
         samples = []
         for episode in episodes:
@@ -307,15 +546,25 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
             lead = true_material_lead(episode.game.truth)  # Red's view, like the result.
             stats[("black_wins", "draws", "red_wins")[result + 1]] += 1
             stats[f"length/{min(episode.plies, GAME_LENGTH_LIMIT)}"] += 1
+            if episode.critic_trace is not None or not result:
+                terminal_view = episode.game.observe()
+                if episode.critic_trace is not None:
+                    episode.critic_trace.record(visible_material(terminal_view.board))
             if not result:
                 stats["draw_lead_sum"] += abs(lead)
-                terminal_view = episode.game.observe()
                 stats["draw_at_no_capture_limit"] += terminal_view.no_capture_plies >= 80
                 stats["draw_at_repeated_position"] += terminal_view.position_occurrences >= 3
             for color, decisions in enumerate(episode.decisions):
                 actor_result, actor_lead = (result, lead) if color == 0 else (-result, -lead)
-                target = reward.target(actor_result, actor_lead)
-                samples.extend(episode_samples(decisions, target, args.gae_lambda, reward, result=actor_result))
+                if az:
+                    critic_aux = None if episode.critic_trace is None else [
+                        episode.critic_trace.targets(ply, color, result)
+                        for ply in episode.critic_decision_plies[color]
+                    ]
+                    samples.extend(alphazero_episode_samples(decisions, actor_result, critic_aux=critic_aux))
+                else:
+                    target = reward.target(actor_result, actor_lead)
+                    samples.extend(episode_samples(decisions, target, args.gae_lambda, reward, result=actor_result))
                 if any(decision.potential >= 9 / FULL_MATERIAL for decision in decisions):
                     stats[("material_lead_wins", "material_lead_draws", "material_lead_losses")[1 - actor_result]] += 1
             if episode.opponent is None:
@@ -343,91 +592,267 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
                 outcome_log_probs.append(sample.decision.outcome_log_probs)
                 outcome_classes.append(1 - sample.result)
                 utility_estimates.append(sample.decision.value)
+            if az:
+                win, _, loss = sample.decision.outcome_log_probs
+                stats["az_value_shift"] += abs(sample.decision.value - math.exp(win) + math.exp(loss))
         if outcome_log_probs:
             diagnostics = wdl_totals(np.asarray(outcome_log_probs), np.asarray(outcome_classes), np.asarray(utility_estimates))
             stats.update((f"wdl/{field}", value) for field, value in zip(WDL_TOTALS, diagnostics, strict=True))
         for phase, totals in zip(POLICY_PHASES, learner.policy_statistics.tolist(), strict=True):
             stats.update((f"policy/{phase}/{field}", value) for field, value in zip(POLICY_TOTALS, totals, strict=True))
+        if reanalysis_pool is not None:
+            reanalysis = puct_search(learner, args, random.Random(f"reanalyze/{prefix}"), reanalysis=True)
+            revised = reanalysis_pool.reanalyze(reanalysis, track_action_q=args.az_q_weight > 0)
+            stats["az_reanalyzed"] = revised.replaced
+            stats["az_historical_policy"] = len(revised.historical)
+            samples.extend(Sample(decision, 0., (0., 1., 0.), 0, policy_only=True) for decision in revised.historical)
         stats["rollout_seconds_targets"] += time.monotonic() - started
         return samples, scores, [stats[name] for name in STATS]
     finally:
+        if isinstance(search_policy, ParallelPUCTSearch):
+            search_policy.close()
         for episode in episodes:
             episode.game.close()
+        opponent_cache.finish_round()
+
+
+def balanced_optimizer_batches(rank_sizes, batch_size):
+    """Return local slice bounds on each rank and the real global count per step."""
+    steps = (max(rank_sizes) + batch_size - 1) // batch_size
+    # Spread the remainder across the whole epoch. No rank exceeds its batch cap.
+    bounds = [[(index * size + steps - 1) // steps for index in range(steps + 1)] for size in rank_sizes]
+    global_counts = [sum(rank[index + 1] - rank[index] for rank in bounds) for index in range(steps)]
+    return bounds, global_counts
+
+
+def _critic_mask(mask, policy_only):
+    return mask if policy_only is None else mask & ~policy_only[:, None]
+
+
+def critic_aux_statistics(rollout):
+    """Count valid per-output targets on current trajectories only."""
+    tactical_counts = rollout.advantages.new_zeros(3)
+    tactical_positives = rollout.advantages.new_zeros(3)
+    material_counts = rollout.advantages.new_zeros(2)
+    if rollout.tactical_mask is not None:
+        mask = _critic_mask(rollout.tactical_mask, rollout.policy_only)
+        tactical_counts = mask.sum(dim=0)
+        tactical_positives = rollout.tactical_targets.masked_fill(~mask, 0.).sum(dim=0)
+    if rollout.material_mask is not None:
+        material_counts = _critic_mask(rollout.material_mask, rollout.policy_only).sum(dim=0)
+    return torch.cat((tactical_counts, tactical_positives, material_counts)).tolist()
+
+
+def critic_aux_loss(prediction, targets, valid, policy_only, real, *, tactical):
+    """Summed masked auxiliary loss, connected even if this rank has no targets."""
+    if targets is None:
+        return prediction[:, :0].float().sum()
+    mask = _critic_mask(valid[:real], None if policy_only is None else policy_only[:real])
+    prediction = prediction[:real].float().masked_fill(~mask, 0.)
+    targets = targets[:real].float().masked_fill(~mask, 0.)
+    if tactical:
+        errors = torch.nn.functional.binary_cross_entropy_with_logits(prediction, targets, reduction="none")
+    else:
+        errors = torch.nn.functional.smooth_l1_loss(prediction, targets, reduction="none")
+    return errors.masked_fill(~mask, 0.).sum()
 
 
 def optimize(network, optimizer, samples: list[Sample], args, runtime):
     network.train()
+    az = getattr(args, "algorithm", "ppo") == "alphazero"
     device = runtime.device
     nonempty = runtime.sum(torch.tensor(int(bool(samples)), device=device, dtype=torch.int32))
     if nonempty.item() != runtime.world_size:
         raise RuntimeError("Each rank must collect at least one learner decision")
     packing_started = time.monotonic()
     rollout = RolloutBatch.from_samples(samples, device)
-    action_slots = (rollout.inputs.legal_actions == rollout.actions[:, None]).float().argmax(1)
-    rank_data = runtime.gather([time.monotonic() - packing_started, len(samples)])
+    labeled = sum(row.decision.search_target is not None for row in samples) if rollout.search_targets is not None else 0
+    tactical_weight = getattr(args, "az_tactical_weight", 0.)
+    material_weight = getattr(args, "az_material_weight", 0.)
+    use_aux = az and (tactical_weight > 0 or material_weight > 0)
+    local_aux = critic_aux_statistics(rollout) if use_aux else []
+    rank_data = runtime.gather([time.monotonic() - packing_started, len(samples), labeled, *local_aux])
     rank_sizes = [int(row[1]) for row in rank_data]
-    advantages = rollout.advantages
-    moments = torch.stack((advantages.sum(), advantages.square().sum(), advantages.new_tensor(len(samples))))
-    total, squares, count = runtime.sum(moments).unbind()
-    mean = total / count
-    variance = (squares / count - mean.square()).clamp_min(0)
-    advantages = (advantages - mean) / (variance + 1e-8).sqrt()
+    total_rows = sum(rank_sizes)
+    label_fraction = sum(row[2] for row in rank_data) / total_rows
+    if use_aux:
+        global_aux = np.asarray([row[3:] for row in rank_data]).sum(axis=0)
+        tactical_counts, tactical_positives, material_counts = np.split(global_aux, (3, 6))
+        tactical_fraction = float(tactical_counts.sum()) / total_rows
+        material_fraction = float(material_counts.sum()) / total_rows
+    if az:
+        if label_fraction != 1:
+            raise ValueError("Every AlphaZero training position requires root visit counts")
+    else:
+        action_slots = (rollout.inputs.legal_actions == rollout.actions[:, None]).float().argmax(1)
+        advantages = rollout.advantages
+        moments = torch.stack((advantages.sum(), advantages.square().sum(), advantages.new_tensor(len(samples))))
+        total, squares, count = runtime.sum(moments).unbind()
+        mean = total / count
+        variance = (squares / count - mean.square()).clamp_min(0)
+        advantages = (advantages - mean) / (variance + 1e-8).sqrt()
     # Every rank executes the same number of steps. Padding contributes no loss or statistics.
-    global_counts = [sum(min(args.batch, max(0, size - start)) for size in rank_sizes)
-                     for start in range(0, max(rank_sizes), args.batch)]
+    bounds_by_rank, global_counts = balanced_optimizer_batches(rank_sizes, args.batch)
+    bounds = bounds_by_rank[runtime.rank]
     metrics = np.zeros(6)
+    search_loss_sum = 0.0
+    optimized_labels = 0
+    q_loss_sum = 0.
+    q_sample_count = 0
+    tactical_loss_sum = 0.
+    material_loss_sum = 0.
+    use_q = az and args.az_q_weight > 0
     optimized_samples = 0
     gradient_norm = 0.0
     peak_grad_norm = 0.0
+    peak_grad_batch = 0
+    min_optimizer_batch = max(global_counts)
     clipped_grad_steps = 0
     steps = 0
     stop = False
     for _ in range(args.epochs):
         order = torch.randperm(len(samples)).to(device)
         for index, global_count in enumerate(global_counts):
-            start = index * args.batch
-            indices = order[start : start + args.batch]
+            indices = order[bounds[index] : bounds[index + 1]]
             real = len(indices)
             if not real:
                 indices = order[:1]
             batch = rollout.index_select(indices)
-            selected_advantages = advantages.index_select(0, indices)
             optimizer.zero_grad(set_to_none=True)
             with runtime.amp():
-                logits, wdl, true_wdl = network(batch.inputs, include_outcome=True, packed_policy=True)
-            slots = action_slots.index_select(0, indices)
-            terms = ppo_terms(logits.float(), wdl.float(), slots, batch.log_probs, selected_advantages,
-                              batch.targets, args.clip)
-            outcome_loss = torch.nn.functional.cross_entropy(true_wdl.float(), batch.outcome_classes, reduction="none")
-            terms = (*terms, outcome_loss)
-            totals = torch.stack([term[:real].sum() for term in terms])
-            policy, value, entropy = totals[:3].unbind()
-            loss = (policy + args.value_weight * value + args.outcome_weight * totals[5] - args.entropy * entropy)
+                flags = {"include_action_q": True} if use_q else {}
+                if use_aux:
+                    flags["include_critic_aux"] = True
+                outputs = network(batch.inputs, include_outcome=True, packed_policy=True, **flags)
+            logits, wdl, true_wdl = outputs[:3]
+            logits = logits.float()
+            targets = batch.search_targets
+            zero = logits.new_zeros(())
+            auxiliary, batch_labels = zero, zero
+            q_loss, q_count = zero, zero
+            tactical_loss, material_loss = zero, zero
+            if az:
+                policy_ce, outcome_ce, target_kl = alphazero_terms(
+                    logits, true_wdl.float(), targets.slots, targets.probabilities, batch.outcome_classes,
+                    include_target_kl=True,
+                )
+                policy = policy_ce[:real].sum()
+                outcome = outcome_ce[:real].sum()
+                target_kl_sum = target_kl[:real].sum()
+                if batch.policy_only is not None:
+                    historical = batch.policy_only[:real]
+                    policy = policy - 0.75 * policy_ce[:real].masked_fill(~historical, 0.).sum()
+                    target_kl_sum = target_kl_sum - 0.75 * target_kl[:real].masked_fill(~historical, 0.).sum()
+                    outcome = outcome_ce[:real].masked_fill(historical, 0.).sum()
+                if use_q:
+                    q_predictions = outputs[3].float()
+                    q_targets = batch.action_q_targets
+                    if q_targets is None:
+                        q_loss = q_predictions[:, :0].sum()
+                    else:
+                        q_ce = action_q_loss(q_predictions, q_targets.slots, q_targets.values, q_targets.visits,
+                                             min_visits=2)[:real]
+                        annotation = (q_targets.visits[:real] >= 2).any(dim=1)
+                        if batch.policy_only is not None:
+                            q_ce = q_ce.masked_fill(historical, 0.)
+                            annotation = annotation & ~historical
+                        q_loss = q_ce.sum()
+                        q_count = annotation.sum().to(logits.dtype)
+                loss = policy + args.az_outcome_weight * outcome + args.az_q_weight * q_loss
+                totals = torch.stack((policy, zero, zero, target_kl_sum, zero, outcome))
+                auxiliary = policy
+                batch_labels = logits.new_tensor(real)
+            else:
+                slots = action_slots.index_select(0, indices)
+                selected_advantages = advantages.index_select(0, indices)
+                terms = ppo_terms(logits, wdl.float(), slots, batch.log_probs, selected_advantages, batch.targets, args.clip)
+                outcome_loss = torch.nn.functional.cross_entropy(true_wdl.float(), batch.outcome_classes, reduction="none")
+                totals = torch.stack([term[:real].sum() for term in (*terms, outcome_loss)])
+                policy, value, entropy = totals[:3].unbind()
+                loss = policy + args.value_weight * value + args.outcome_weight * totals[5] - args.entropy * entropy
             loss = loss * (runtime.world_size / global_count)
+            if use_aux:
+                tactical_prediction, material_prediction = outputs[-2:]
+                tactical_loss = critic_aux_loss(
+                    tactical_prediction, batch.tactical_targets, batch.tactical_mask, batch.policy_only,
+                    real, tactical=True,
+                )
+                material_loss = critic_aux_loss(
+                    material_prediction, batch.material_targets, batch.material_mask, batch.policy_only,
+                    real, tactical=False,
+                )
+                # Use each head's global label density to keep sparse updates
+                # proportionate. The floor avoids magnifying a one-label batch.
+                loss = loss + runtime.world_size * (
+                    tactical_weight * tactical_loss / max(1., global_count * tactical_fraction)
+                    + material_weight * material_loss / max(1., global_count * material_fraction)
+                )
+            if not az and targets is not None:
+                per_target = search_policy_loss(logits, targets.slots, targets.probabilities, targets.confidence)
+                auxiliary = per_target[:real].sum()
+                batch_labels = (targets.confidence[:real] > 0).sum().to(totals.dtype)
+                # Scale by expected labels per global minibatch, with a floor for sparse rounds.
+                loss = loss + args.search_target_weight * auxiliary * (
+                    runtime.world_size / max(1., global_count * label_fraction)
+                )
             loss.backward()
             norm = torch.nn.utils.clip_grad_norm_(network.parameters(), args.grad_norm)
-            reported = runtime.sum(torch.cat((totals.detach(), norm.float().reshape(1)))).tolist()
+            diagnostics = torch.stack((norm.float(), auxiliary.detach(), batch_labels, q_loss.detach(), q_count,
+                                       tactical_loss.detach(), material_loss.detach()))
+            reported = runtime.sum(torch.cat((totals.detach(), diagnostics))).tolist()
             if not all(np.isfinite(reported)):
-                raise RuntimeError("Non-finite PPO statistics or gradients")
+                raise RuntimeError("Non-finite training statistics or gradients")
             optimizer.step()
             metrics += reported[:6]
             optimized_samples += global_count
+            min_optimizer_batch = min(min_optimizer_batch, global_count)
             step_norm = reported[6] / runtime.world_size
+            search_loss_sum += reported[7]
+            optimized_labels += int(reported[8])
+            q_loss_sum += reported[9]
+            q_sample_count += int(reported[10])
+            tactical_loss_sum += reported[11]
+            material_loss_sum += reported[12]
             gradient_norm += step_norm
-            peak_grad_norm = max(peak_grad_norm, step_norm)
+            if step_norm > peak_grad_norm:
+                peak_grad_norm = step_norm
+                peak_grad_batch = global_count
             clipped_grad_steps += step_norm > args.grad_norm
             steps += 1
-            if args.target_kl and reported[3] / global_count > args.target_kl:
+            if not az and args.target_kl and reported[3] / global_count > args.target_kl:
                 stop = True
                 break
         if stop:
             break
     policy, value, entropy, kl, clipped, outcome = (metrics / optimized_samples).tolist()
-    return dict(policy_loss=policy, value_loss=value, outcome_loss=outcome, entropy=entropy, kl=kl,
-                clip_fraction=clipped, rollout_pack_seconds=max(row[0] for row in rank_data),
+    critic_metrics = {}
+    if use_aux:
+        # AlphaZero consumes every row in every configured epoch.
+        tactical_total = int(tactical_counts.sum()) * args.epochs
+        material_total = int(material_counts.sum()) * args.epochs
+        critic_metrics = dict(
+            critic_tactical_loss=tactical_loss_sum / tactical_total if tactical_total else None,
+            critic_material_loss=material_loss_sum / material_total if material_total else None,
+            critic_tactical_labels=tactical_total, critic_material_labels=material_total,
+            critic_tactical_labels_by_output=(tactical_counts * args.epochs).astype(int).tolist(),
+            critic_material_labels_by_output=(material_counts * args.epochs).astype(int).tolist(),
+            critic_tactical_positive_rates=[
+                float(positives / count) if count else None
+                for positives, count in zip(tactical_positives, tactical_counts, strict=True)
+            ],
+        )
+    return dict(policy_loss=policy, value_loss=None if az else value, outcome_loss=outcome,
+                entropy=None if az else entropy, kl=None if az else kl, clip_fraction=None if az else clipped,
+                az_target_kl=kl if az else None,
+                rollout_pack_seconds=max(row[0] for row in rank_data),
                 grad_norm=gradient_norm / steps, grad_norm_max=peak_grad_norm,
+                peak_grad_batch=peak_grad_batch, min_optimizer_batch=min_optimizer_batch,
                 grad_clipped_fraction=clipped_grad_steps / steps,
-                optimizer_steps=steps, optimizer_samples=optimized_samples)
+                search_policy_loss=search_loss_sum / optimized_labels if optimized_labels else None,
+                search_optimizer_labels=optimized_labels,
+                action_q_loss=q_loss_sum / q_sample_count if q_sample_count else None,
+                action_q_rows=q_sample_count,
+                optimizer_steps=steps, optimizer_samples=optimized_samples, **critic_metrics)
 
 
 def summarize(stats: dict, league: list[int]) -> dict:
@@ -485,17 +910,91 @@ def summarize_games(stats):
     }
 
 
+def summarize_search_targets(stats):
+    accepted = int(stats["search_target_labels"])
+    return dict(
+        selected=int(stats["search_target_roots"]),
+        accepted=accepted,
+        mean_confidence=stats["search_target_confidence_sum"] / accepted if accepted else None,
+        mean_margin=stats["search_target_margin_sum"] / accepted if accepted else None,
+    )
+
+
+def accumulate_gumbel_quality(stats, quality):
+    stats["gumbel/roots"] += 1
+    for name in ("candidates", "legal_actions", "initial_worlds", "finalist_worlds", "finalist_world_wins",
+                 "finalist_world_losses", "cutoff_split_checks", "cutoff_split_reversals"):
+        stats[f"gumbel/{name}"] += getattr(quality, name)
+    if quality.finalist_delta is not None:
+        stats["gumbel/finalist_roots"] += 1
+        stats["gumbel/finalist_delta"] += quality.finalist_delta
+    if quality.finalist_delta_std is not None:
+        stats["gumbel/finalist_spread_roots"] += 1
+        stats["gumbel/finalist_delta_std"] += quality.finalist_delta_std
+
+
+def gumbel_quality_summary(stats):
+    sums = {name: stats[f"gumbel/{name}"] for name in GUMBEL_STATS}
+    if not sums["roots"]:
+        return None
+
+    def ratio(total, count):
+        return sums[total] / sums[count] if sums[count] else None
+
+    counts = ("roots", "finalist_roots", "finalist_worlds", "finalist_world_wins", "finalist_world_losses",
+              "cutoff_split_checks", "cutoff_split_reversals")
+    return dict(
+        **{name: int(sums[name]) for name in counts},
+        mean_candidates=ratio("candidates", "roots"),
+        legal_candidate_coverage=ratio("candidates", "legal_actions"),
+        mean_initial_paired_worlds=ratio("initial_worlds", "roots"),
+        mean_finalist_paired_worlds=ratio("finalist_worlds", "finalist_roots"),
+        mean_winner_paired_delta=ratio("finalist_delta", "finalist_roots"),
+        mean_winner_paired_delta_std=ratio("finalist_delta_std", "finalist_spread_roots"),
+        cutoff_split_reversal_rate=ratio("cutoff_split_reversals", "cutoff_split_checks"),
+    )
+
+
+def include_actor_shards(path, iteration, samples, scores, stats, runtime):
+    from .actor_shards import load_shard, ready_shards
+
+    # Freeze membership on rank zero so every complete shard is assigned exactly once.
+    selections = [ready_shards(path, iteration) if runtime.rank == 0 else None]
+    if runtime.world_size > 1:
+        dist.broadcast_object_list(selections, src=0, device=runtime.device)
+    for shard_id in selections[0][runtime.rank::runtime.world_size]:
+        external, opponents, counts = load_shard(path, iteration, shard_id)
+        if set(opponents) != set(scores) or len(counts) != len(STATS):
+            raise ValueError(f"Actor shard {shard_id} has incompatible league or rollout statistics")
+        samples.extend(external)
+        for opponent, results in opponents.items():
+            for index, value in enumerate(results):
+                scores[opponent][index] += value
+        for index, (key, value) in enumerate(zip(STATS, counts, strict=True)):
+            if not key.startswith("rollout_seconds_") and key not in ACTOR_STATS:
+                stats[index] += value
+        stats[STATS.index("external_actor_shards")] += 1
+        stats[STATS.index("external_actor_games")] += sum(counts[STATS.index(key)] for key in ("red_wins", "draws", "black_wins"))
+        stats[STATS.index("external_actor_decisions")] += len(external)
+
+
 def train(args):
     output = args.out.resolve()
     output.mkdir(parents=True, exist_ok=True)
+    actor_shards = output / "actor-shards" if args.use_actor_shards else None
     last = output / "last.pt"
     if not args.resume and (last.exists() or next(output.glob("snapshot-*.pt"), None)):
         raise FileExistsError(f"Run directory already has checkpoints: {output}; use --resume")
     runtime = init_runtime(args.device, args.bf16)
     try:
-        checkpoint = torch.load(last, map_location="cpu", weights_only=True) if args.resume else None
+        checkpoint = (torch.load(last, map_location="cpu", weights_only=True, mmap=args.checkpoint_mmap)
+                      if args.resume else None)
         if checkpoint and checkpoint["seed"] != args.seed:
             raise ValueError("Use the same --seed when resuming")
+        previous_algorithm = checkpoint.get("algorithm", "ppo") if checkpoint else args.algorithm
+        switching = previous_algorithm != args.algorithm
+        if switching and not (previous_algorithm == "ppo" and args.algorithm == "alphazero" and args.warm_start_ppo):
+            raise ValueError(f"Checkpoint uses {previous_algorithm}, requested {args.algorithm}")
         reward_settings = resolve_reward_settings(args, checkpoint)
         pool = [Snapshot(**item) for item in checkpoint["league"]] if checkpoint else []
         for snapshot in pool:
@@ -507,11 +1006,25 @@ def train(args):
             config = ModelConfig.reference()
         else:
             config = ModelConfig.small() if args.smoke_model else ModelConfig()
+        if args.critic_aux and not config.critic_aux:
+            config = replace(config, critic_aux=True)
+        if config.critic_aux and not args.critic_aux:
+            raise ValueError("A trainable auxiliary critic checkpoint requires --critic-aux")
+        if args.az_q_width and config.action_q_width not in (0, args.az_q_width):
+            raise ValueError("Resume with the checkpoint's action Q width")
+        if args.az_q_width and not config.action_q_width:
+            config = replace(config, action_q_width=args.az_q_width)
+        if config.action_q_width and (args.algorithm != "alphazero" or not args.az_q_weight):
+            raise ValueError("A trainable Q checkpoint requires a positive AlphaZero Q loss weight")
         torch.manual_seed(args.seed)
         model = PolicyValueNet(config)
         had_outcome = True
         if checkpoint:
             had_outcome = load_policy_state(model, checkpoint["model"])
+            had_action_q = any(name.startswith("action_q.") for name in checkpoint["model"])
+            had_critic_aux = any(name.startswith("critic_aux.") for name in checkpoint["model"])
+        if args.algorithm == "alphazero":
+            model.value.requires_grad_(False)
         model.to(runtime.device)
         network = model
         if runtime.world_size > 1:
@@ -520,17 +1033,21 @@ def train(args):
         optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
         first = 1
         if checkpoint:
-            restore_optimizer(optimizer, checkpoint["optimizer"], model, had_outcome)
+            if not switching:
+                restore_optimizer(optimizer, checkpoint["optimizer"], model, had_outcome, had_action_q=had_action_q,
+                                  had_critic_aux=had_critic_aux,
+                                  mapped_checkpoint=args.checkpoint_mmap)
             for group in optimizer.param_groups:
                 group["lr"] = args.lr
             first = checkpoint["iteration"] + 1
             del checkpoint
         elif runtime.rank == 0:
             # Commit an authoritative starting state before creating any league snapshots.
-            save_training_state(last, model, optimizer, 0, [], args.seed, reward_settings)
+            save_training_state(last, model, optimizer, 0, [], args.seed, reward_settings, args.algorithm, args.az_root_selection)
         if runtime.world_size > 1:
             dist.barrier()
         memory_backend = runtime.accelerator_memory()
+        opponent_cache = OpponentCache(args.opponent_cache_size, config, output, runtime, args.inference_batch)
         for iteration in range(first, args.iterations + 1):
             started = time.monotonic()
             if memory_backend is not None:
@@ -541,7 +1058,22 @@ def train(args):
                 annealed(reward_settings["shaping"], iteration, reward_settings["material_iterations"]),
                 annealed(reward_settings["draw_margin"], iteration, reward_settings["material_iterations"]),
             )
-            samples, scores, stats = collect(model, config, pool, output, args, runtime, iteration, reward)
+            reanalysis_pool = None
+            if args.az_reanalysis_per_rank:
+                from .reanalysis import ReanalysisPool
+
+                reanalysis_pool = ReanalysisPool(
+                    args.az_reanalysis_per_rank,
+                    seed=random.Random(f"reanalyze/{args.seed}/{iteration}/{runtime.rank}").getrandbits(64),
+                    checkpoint=iteration - 1, path=output / "reanalysis" / f"rank-{runtime.rank}.json",
+                    provenance=f"{args.seed}/{config.width}/{config.layers}/{runtime.rank}",
+                )
+            samples, scores, stats = collect(
+                model, config, pool, output, args, runtime, iteration, reward, opponent_cache=opponent_cache,
+                reanalysis_pool=reanalysis_pool,
+            )
+            if actor_shards is not None:
+                include_actor_shards(actor_shards, iteration, samples, scores, stats, runtime)
             sampled = time.monotonic()
             stats = runtime.sum(torch.tensor(stats, dtype=torch.float32, device=runtime.device)).tolist()
             league = [0, 0, 0]
@@ -561,7 +1093,12 @@ def train(args):
                     weights = {name: parameter.detach().cpu() for name, parameter in model.state_dict().items()}
                     atomic_save(dict(model_config=asdict(config), model=weights), output / pool[-1].filename)
             if runtime.rank == 0:
-                save_training_state(last, model, optimizer, iteration, pool, args.seed, reward_settings)
+                save_training_state(last, model, optimizer, iteration, pool, args.seed, reward_settings,
+                                    args.algorithm, args.az_root_selection)
+                if actor_shards is not None and iteration >= 2:
+                    from .actor_shards import prune_actor_shards
+
+                    prune_actor_shards(actor_shards, iteration - 2)
                 checkpoint_seconds = time.monotonic() - checkpoint_started
             local_measurements = [sampled - started, optimization_seconds, time.monotonic() - started]
             if memory_backend is not None:
@@ -570,19 +1107,54 @@ def train(args):
             measurements = runtime.gather(local_measurements)
             if runtime.rank == 0:
                 stats_by_name = dict(zip(STATS, stats, strict=True))
+                roots = int(stats_by_name["az_root_count"])
+                forced = int(stats_by_name["az_forced_roots"])
+                proven = int(stats_by_name["az_proven_roots"])
+                searched = roots - forced - proven
+                alphazero = None if not roots else dict(
+                    root_selection=args.az_root_selection,
+                    searched_decisions=searched, forced_decisions=forced, proved_decisions=proven,
+                    simulations_per_root=stats_by_name["az_simulations"] / max(1, searched),
+                    base_simulations=args.az_simulations, max_simulations=args.az_max_simulations or args.az_simulations,
+                    learner_simulations=int(stats_by_name["az_simulations"]),
+                    network_batches=int(stats_by_name["az_network_batches"]),
+                    network_positions=int(stats_by_name["az_network_rows"]), cache_hits=int(stats_by_name["az_cache_hits"]),
+                    reanalyzed=int(stats_by_name["az_reanalyzed"]), historical_policy=int(stats_by_name["az_historical_policy"]),
+                    reanalysis_candidates=args.az_reanalysis_candidates if args.az_reanalysis_per_rank else None,
+                    reanalysis_simulations=args.az_reanalysis_simulations if args.az_reanalysis_per_rank else None,
+                    action_q_weight=args.az_q_weight, action_q_bias=args.az_q_bias,
+                    mean_visit_entropy=stats_by_name["az_root_entropy"] / max(1, searched),
+                    mean_top_visit_share=stats_by_name["az_root_top_share"] / max(1, searched),
+                    mean_visited_moves=stats_by_name["az_visited_moves"] / max(1, searched),
+                    mean_target_entropy=stats_by_name["az_target_entropy"] / roots,
+                    mean_target_top_share=stats_by_name["az_target_top_share"] / roots,
+                    mean_prior_to_search_value_gap=stats_by_name["az_value_shift"] / roots,
+                    c_puct=args.az_c_puct, dirichlet_fraction=args.az_dirichlet_fraction,
+                    dirichlet_alpha=args.az_dirichlet_alpha, opening_plies=args.az_opening_plies,
+                    opening_temperature=args.az_temperature, outcome_weight=args.az_outcome_weight,
+                    gumbel_candidates=args.az_gumbel_candidates if args.az_root_selection == "gumbel" else None,
+                    gumbel_scale=args.az_gumbel_scale if args.az_root_selection == "gumbel" else None,
+                    gumbel_c_scale=args.az_gumbel_c_scale if args.az_root_selection == "gumbel" else None,
+                    paired_layout_quality=gumbel_quality_summary(stats_by_name),
+                    warm_started_from_ppo=switching and iteration == first,
+                )
                 memory = {} if memory_backend is None else dict(
                     accelerator_peak_allocated_mib_by_rank=[item[3] for item in measurements],
                     accelerator_peak_reserved_mib_by_rank=[item[4] for item in measurements],
                 )
                 line = json.dumps(dict(
-                    iteration=iteration, **summarize(stats_by_name, league),
+                    iteration=iteration, algorithm=args.algorithm, alphazero=alphazero, **summarize(stats_by_name, league),
+                    **{field: int(stats_by_name[field]) for field in ACTOR_STATS},
                     shaping=reward.shaping, draw_margin=reward.draw_margin, draw_reward=reward.draw,
                     reward_settings=reward_settings,
                     game_diagnostics=summarize_games(stats_by_name),
+                    search_target_diagnostics=summarize_search_targets(stats_by_name),
                     policy_diagnostics={phase: summarize_policy([stats_by_name[f"policy/{phase}/{field}"]
                                                                   for field in POLICY_TOTALS])
                                         for phase in POLICY_PHASES},
-                    rules_wdl_diagnostics=summarize_wdl([stats_by_name[f"wdl/{field}"] for field in WDL_TOTALS]),
+                    rules_wdl_diagnostics={key: value for key, value in summarize_wdl(
+                        [stats_by_name[f"wdl/{field}"] for field in WDL_TOTALS]
+                    ).items() if not roots or not key.startswith("shaped_true_value_")},
                     optimizer_sample_fraction=min(1., metrics.get("optimizer_samples", 0) /
                                                   stats_by_name["learner_decisions"]),
                     checkpoint_seconds=checkpoint_seconds,
@@ -592,12 +1164,18 @@ def train(args):
                         ranks=runtime.world_size, games_per_rank=args.games_per_rank,
                         active_games_per_rank=args.active_games_per_rank or args.games_per_rank,
                         inference_batch_per_rank=args.inference_batch, device=args.device, bf16=args.bf16,
+                        search_cpu_workers_per_rank=args.search_cpu_workers,
+                        opponent_cache_size=args.opponent_cache_size,
+                        search_targets_per_rank=args.search_targets_per_rank, search_start=args.search_start,
+                        search_candidates=args.search_candidates, search_worlds=args.search_worlds,
+                        search_depth=args.search_depth, search_target_temperature=args.search_target_temperature,
                     ),
                     optimizer_settings=dict(
                         lr=args.lr, batch_per_rank=args.batch, nominal_global_batch=args.batch * runtime.world_size,
                         epochs=args.epochs, clip=args.clip, target_kl=args.target_kl, grad_norm=args.grad_norm,
                         entropy=args.entropy, value_weight=args.value_weight, outcome_weight=args.outcome_weight,
-                        gae_lambda=args.gae_lambda,
+                        gae_lambda=args.gae_lambda, search_target_weight=args.search_target_weight,
+                        critic_tactical_weight=args.az_tactical_weight, critic_material_weight=args.az_material_weight,
                     ),
                     **summarize_timings([item[:3] for item in measurements], stats_by_name["plies"],
                                         stats_by_name["learner_decisions"]),
@@ -608,19 +1186,52 @@ def train(args):
                 print(line, flush=True)
             if runtime.world_size > 1:
                 dist.barrier()
+            if reanalysis_pool is not None:
+                reanalysis_pool.save(iteration)
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
 
 
-def main(argv=None):
+def parse_training_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--device", choices=("cpu", "cuda", "npu"), default="cpu")
+    parser.add_argument("--algorithm", choices=("ppo", "alphazero"), default="ppo")
+    parser.add_argument("--use-actor-shards", action="store_true", help="consume completed same-version actor cohorts")
+    parser.add_argument("--az-upgrade", action="store_true",
+                        help="use exact tactics, adaptive Gumbel budgets, an action Q head and recent reanalysis")
+    parser.add_argument("--critic-aux", action="store_true",
+                        help="learn realized tactical events and visible material changes from self-play")
+    parser.add_argument("--warm-start-ppo", action="store_true",
+                        help="allow AlphaZero to resume from PPO weights with a fresh optimizer")
+    parser.add_argument("--az-simulations", type=int, default=32)
+    parser.add_argument("--az-opening-plies", type=int, default=30)
+    parser.add_argument("--az-root-selection", choices=("puct", "gumbel"), default="puct")
+    parser.add_argument("--az-gumbel-candidates", type=int, default=4)
+    parser.add_argument("--az-max-simulations", type=int, help="adaptive simulation cap with --az-upgrade")
+    parser.add_argument("--az-reanalysis-candidates", type=int, help="candidate count for reanalysis")
+    parser.add_argument("--az-reanalysis-simulations", type=int, help="simulation budget for reanalysis")
+    for name, default in dict(az_c_puct=1.5, az_dirichlet_alpha=0.3, az_dirichlet_fraction=0.25,
+                              az_temperature=1.0, az_outcome_weight=1.0, az_gumbel_scale=1.0,
+                              az_gumbel_c_scale=0.25).items():
+        parser.add_argument(f"--{name.replace('_', '-')}", type=float, default=default)
     for switch in ("bf16", "resume", "smoke-model", "reference-model", "prioritized"):
         parser.add_argument(f"--{switch}", action="store_true")
     parser.add_argument("--active-games-per-rank", type=int,
                         help="refill active slots until the rank's fixed game quota has been admitted")
+    parser.add_argument("--search-cpu-workers", type=int, default=1,
+                        help="CPU processes per GPU for learner Gumbel search (1 uses in-process search)")
+    parser.add_argument("--opponent-cache-size", type=int, default=0,
+                        help="number of frozen snapshot actors retained on each rank between rounds")
+    parser.add_argument("--checkpoint-mmap", action="store_true",
+                        help="memory-map CPU checkpoint tensors while restoring last.pt with --resume")
+    parser.add_argument("--search-targets-per-rank", type=int, default=0,
+                        help="maximum learner positions per rank and round labeled by search after --search-start")
+    parser.add_argument("--search-target-temperature", type=float, default=0.1,
+                        help="temperature for turning mean search scores into a candidate distribution")
+    parser.add_argument("--search-target-weight", type=float, default=0.05,
+                        help="weight of the confidence-weighted search policy loss")
     for name, default in dict(iterations=100, seed=0, games_per_rank=64, inference_batch=64,
                               batch=64, epochs=3, snapshot_every=10, pool_size=16, search_start=21,
                               search_candidates=4, search_worlds=8, search_depth=1).items():
@@ -634,6 +1245,53 @@ def main(argv=None):
     for switch in ("draw-reward", "shaping", "draw-margin"):
         parser.add_argument(f"--{switch}", type=float)
     args = parser.parse_args(argv)
+    if args.critic_aux and args.algorithm != "alphazero":
+        parser.error("--critic-aux requires --algorithm alphazero")
+    if args.search_cpu_workers < 1 or (args.search_cpu_workers > 1 and
+            (args.algorithm != "alphazero" or args.az_root_selection != "gumbel")):
+        parser.error("Parallel search requires a positive worker count and Gumbel AlphaZero")
+    args.az_tactical_weight = 0.05 if args.critic_aux else 0.
+    args.az_material_weight = 0.05 if args.critic_aux else 0.
+    args.az_tactical = args.az_upgrade
+    if not args.az_upgrade and any(value is not None for value in (
+        args.az_max_simulations, args.az_reanalysis_candidates, args.az_reanalysis_simulations,
+    )):
+        parser.error("Adaptive budget and reanalysis settings require --az-upgrade")
+    if args.az_upgrade and args.az_max_simulations is None:
+        args.az_max_simulations = 24
+    args.az_adaptive_margin = 0.12
+    args.az_prediction_cache_size = 1024 if args.az_upgrade else 0
+    args.az_q_width = 64 if args.az_upgrade else 0
+    args.az_q_weight = 0.10 if args.az_upgrade else 0.
+    args.az_q_bias = 0.15 if args.az_upgrade else 0.
+    args.az_reanalysis_per_rank = 24 if args.az_upgrade else 0
+    if args.az_reanalysis_simulations is None:
+        args.az_reanalysis_simulations = 48
+    if args.az_reanalysis_candidates is None:
+        args.az_reanalysis_candidates = min(args.az_gumbel_candidates, args.az_reanalysis_simulations)
+    if args.az_upgrade and (args.algorithm != "alphazero" or args.az_root_selection != "gumbel"
+                            or args.az_simulations > args.az_max_simulations
+                            or args.az_reanalysis_simulations <= args.az_max_simulations
+                            or not 1 <= args.az_reanalysis_candidates <= args.az_reanalysis_simulations):
+        parser.error("--az-upgrade requires Gumbel AlphaZero, base <= cap < reanalysis, and valid reanalysis candidates")
+    if args.warm_start_ppo and (args.algorithm != "alphazero" or not args.resume):
+        parser.error("--warm-start-ppo requires --algorithm alphazero --resume")
+    if args.use_actor_shards and args.algorithm != "alphazero":
+        parser.error("External actor shards require AlphaZero policy and outcome targets")
+    if args.algorithm == "alphazero":
+        if args.search_targets_per_rank or any(getattr(args, name) not in (None, 0) for name in STRICT_REWARD_SETTINGS):
+            parser.error("AlphaZero uses tree visit counts and rules outcomes, so disable PPO search labels and shaping")
+        positive = (args.az_c_puct, args.az_dirichlet_alpha, args.az_temperature, args.az_outcome_weight)
+        if (args.az_simulations < 2 or args.az_opening_plies < 0
+                or not all(math.isfinite(value) and value > 0 for value in positive)
+                or not 0 <= args.az_dirichlet_fraction <= 1):
+            parser.error("Invalid AlphaZero search or loss settings")
+        if args.az_root_selection == "gumbel" and (
+            not 1 <= args.az_gumbel_candidates <= args.az_simulations
+            or not math.isfinite(args.az_gumbel_scale) or args.az_gumbel_scale < 0
+            or not math.isfinite(args.az_gumbel_c_scale) or args.az_gumbel_c_scale <= 0
+        ):
+            parser.error("Invalid Gumbel root candidate count or scaling")
     if args.smoke_model and args.reference_model:
         parser.error("Select at most one alternate model size")
     integer_settings = (args.iterations, args.games_per_rank, args.inference_batch, args.batch,
@@ -643,6 +1301,17 @@ def main(argv=None):
         parser.error("Iteration, batch, pool and search counts must be positive, depth nonnegative, and seed in [0, 2**63)")
     if args.active_games_per_rank is not None and not 1 <= args.active_games_per_rank <= args.games_per_rank:
         parser.error("Active games per rank must be between one and games per rank")
+    if args.opponent_cache_size < 0:
+        parser.error("Opponent cache size must be nonnegative")
+    if args.search_targets_per_rank < 0:
+        parser.error("Search targets per rank must be nonnegative")
+    if not math.isfinite(args.search_target_temperature) or args.search_target_temperature <= 0:
+        parser.error("Search target temperature must be finite and positive")
+    if not math.isfinite(args.search_target_weight) or args.search_target_weight < 0:
+        parser.error("Search target weight must be finite and nonnegative")
+    if args.search_targets_per_rank and (args.search_candidates < 2 or args.search_worlds < 2
+                                         or not args.search_target_weight):
+        parser.error("Search targets require at least two candidates, two worlds and a positive weight")
     fractions = (args.recent_fraction, args.older_fraction, args.search_fraction)
     if not all(0 <= fraction <= 1 for fraction in fractions) or sum(fractions) > 1:
         parser.error("Opponent fractions must be nonnegative and sum to at most one")
@@ -654,7 +1323,11 @@ def main(argv=None):
             and reward["material_iterations"] >= 0):
         parser.error("The draw reward must lie in [-1, 1], the draw margin in [0, 1]; "
                      "shaping weight and material iterations must be nonnegative")
-    train(args)
+    return args
+
+
+def main(argv=None):
+    train(parse_training_args(argv))
 
 
 if __name__ == "__main__":
