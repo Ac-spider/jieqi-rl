@@ -25,7 +25,7 @@ class _RandomEngine:
         pass
 
 
-@pytest.mark.parametrize("mode", ["direct", "gumbel"])
+@pytest.mark.parametrize("mode", ["direct", "gumbel", "fast"])
 def test_paired_matches_complete(tmp_path, monkeypatch, mode):
     monkeypatch.setattr(jqe_arena, "Jqe", _RandomEngine)
     torch.manual_seed(0)

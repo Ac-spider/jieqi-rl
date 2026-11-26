@@ -48,10 +48,18 @@ class NetworkPlayer:
     """Direct policy (argmax), sampled policy, or Gumbel search with the outcome head."""
 
     def __init__(self, model: PolicyValueNet, device: torch.device, mode: str, simulations: int,
-                 candidates: int, seed: int) -> None:
+                 candidates: int, seed: int, c_scale: float = 0.5) -> None:
         self.model, self.device, self.mode = model, device, mode
         self.rng = random.Random(seed)
         self.search = None
+        self.fast = None
+        if mode == "fast":
+            from concurrent.futures import ThreadPoolExecutor as Pool
+            from .fast_search import SearchConfig, _library_path, _load_library
+            from .selfplay import encoded_search_predictions
+            _load_library(_library_path())  # load once here, not concurrently from the search threads
+            self.fast = (SearchConfig(simulations=simulations, candidates=candidates, gumbel_scale=0.0, c_scale=c_scale),
+                         lambda batch: encoded_search_predictions(self.model, batch, self.device), Pool(16))
         if mode == "gumbel":
             from .az_search import PUCTSearch
             self.search = PUCTSearch(self.predict, root_selection="gumbel", simulations=simulations,
@@ -70,6 +78,13 @@ class NetworkPlayer:
         return joined[:, :-1], joined[:, -1]
 
     def moves(self, matches: list[Match]) -> list[int]:
+        if self.fast is not None:
+            # One native search per game on its own thread; each mirrors the live game from its deal and moves.
+            from .fast_search import FastSearch
+            config, evaluator, pool = self.fast
+            seeds = [self.rng.getrandbits(63) for _ in matches]
+            return list(pool.map(lambda pair: FastSearch(evaluator, config, seed=pair[1]).action(pair[0].game),
+                                 zip(matches, seeds)))
         observations = [match.game.observe() for match in matches]
         if self.search is not None:
             roots = self.search.evaluate(observations, world_factories=[match.game.redeal for match in matches])
@@ -90,7 +105,7 @@ class NetworkPlayer:
 def run(args) -> dict:
     device = torch.device(args.device)
     player = NetworkPlayer(load_model(args.checkpoint, device), device, args.mode, args.simulations,
-                           args.candidates, args.seed)
+                           args.candidates, args.seed, args.c_scale)
     rng = random.Random(args.seed)
     deals = [rng.getrandbits(63) for _ in range(args.pairs)]
     schedule = [(deal, color) for deal in deals for color in (0, 1)]
@@ -164,7 +179,7 @@ def summarize(finished: list[Match], args, seconds: float) -> dict:
         return None if score is None or not 0 < score < 1 else round(-400 * math.log10(1 / score - 1), 1)
 
     return dict(
-        checkpoint=args.checkpoint, mode=args.mode, simulations=args.simulations if args.mode == "gumbel" else None,
+        checkpoint=args.checkpoint, mode=args.mode, simulations=args.simulations if args.mode in ("gumbel", "fast") else None,
         jqe_nodes=args.nodes, pairs=len(pairs), games=len(scores),
         wins=scores.count(1.0), draws=scores.count(0.5), losses=scores.count(0.0),
         capped=sum(match.capped for match in finished),
@@ -178,7 +193,9 @@ def summarize(finished: list[Match], args, seconds: float) -> dict:
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", required=True)
-    parser.add_argument("--mode", choices=("direct", "sample", "gumbel"), default="direct")
+    parser.add_argument("--mode", choices=("direct", "sample", "gumbel", "fast"), default="direct",
+                        help="fast is the native Gumbel search used by self-play")
+    parser.add_argument("--c-scale", type=float, default=0.5)
     parser.add_argument("--simulations", type=int, default=32)
     parser.add_argument("--candidates", type=int, default=8)
     parser.add_argument("--jqe-binary", required=True)

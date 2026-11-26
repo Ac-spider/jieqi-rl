@@ -32,7 +32,7 @@ from .model import ACTIONS, ModelConfig, PolicyValueNet, load_policy_state
 
 SELFPLAY_FORMAT = "selfplay-1"
 _SELFPLAY_PER_POSITION = ("board", "global_features", "black_to_move", "result", "full", "root_value", "selected",
-                          "ply")
+                          "ply", "capped")
 
 
 def load_selfplay(path: Path) -> dict[str, np.ndarray]:
@@ -41,6 +41,8 @@ def load_selfplay(path: Path) -> dict[str, np.ndarray]:
     meta = json.loads(str(arrays.pop("meta")))
     if meta.get("format") != SELFPLAY_FORMAT:
         raise ValueError(f"{path}: unsupported self-play format {meta.get('format')}")
+    # A game stopped by the ply cap has no rules result: its positions learn from the search value alone.
+    arrays["capped"] = arrays["game_capped"][arrays["game"]]
     return arrays
 
 
@@ -80,7 +82,8 @@ def selfplay_batch(arrays: dict[str, np.ndarray], rows: np.ndarray, result_weigh
     outcome[np.arange(len(rows)), 1 - result] = 1.0
     value = np.clip(arrays["root_value"][rows].astype(np.float32), -1, 1)
     searched = np.stack(((1 + value) / 2, np.zeros_like(value), (1 - value) / 2), axis=1)
-    batch["wdl"] = torch.from_numpy(result_weight * outcome + (1 - result_weight) * searched)
+    weight = np.where(arrays["capped"][rows], 0.0, result_weight).astype(np.float32)[:, None]
+    batch["wdl"] = torch.from_numpy(weight * outcome + (1 - weight) * searched)
     batch["target"] = torch.from_numpy(target.argmax(axis=1))
     return batch
 
@@ -215,6 +218,7 @@ def train(args) -> None:
         network = torch.compile(network)
 
     per_rank = args.batch // world_size
+    context = "forkserver" if sys.platform.startswith("linux") else None
     selfplay_rows = round(per_rank * (1 - args.jqe_fraction))
     jqe_rows = per_rank - selfplay_rows
     selfplay_roots = [Path(root) for root in args.selfplay]
@@ -224,13 +228,14 @@ def train(args) -> None:
             selfplay_roots, selfplay_rows, window_shards=args.window_shards, shards_per_group=args.shards_per_group,
             result_weight=args.result_weight, seed=args.seed + 7919 * step, rank=rank, world_size=world_size),
             batch_size=None, num_workers=args.loader_workers, pin_memory=device.type == "cuda",
-            prefetch_factor=4 if args.loader_workers else None, persistent_workers=args.loader_workers > 0))
+            prefetch_factor=4 if args.loader_workers else None, persistent_workers=args.loader_workers > 0,
+            multiprocessing_context=context if args.loader_workers else None))
     if jqe_rows:
         loaders.append(DataLoader(JqeStream(
             [Path(root) for root in args.jqe], jqe_rows, shards_per_group=args.shards_per_group,
             score_weight=args.score_weight, seed=args.seed + 104729 + 7919 * step, rank=rank, world_size=world_size),
             batch_size=None, num_workers=max(1, args.loader_workers // 2), pin_memory=device.type == "cuda",
-            prefetch_factor=4, persistent_workers=True))
+            prefetch_factor=4, persistent_workers=True, multiprocessing_context=context))
     log = open(out / "log.jsonl", "a", encoding="utf-8") if rank == 0 else None
     # Agreement with jqe on held-out distillation games, to watch how far self-play moves the policy.
     validation = (distill.Validation(out, [Path(root) for root in args.jqe], 24, args.val_positions, 1024,
@@ -248,9 +253,10 @@ def train(args) -> None:
             return
         weights = dict(model=model.state_dict(), model_config=asdict(config), step=step, iteration=step,
                        algorithm="selfplay")
-        distill.atomic_save(weights, out / "last.pt")
+        # Commit the training state before exposing the weights to the workers.
         distill.atomic_save(dict(weights, optimizer=optimizer.state_dict(), selfplay_consumed=consumed),
                             state_path)
+        distill.atomic_save(weights, out / "last.pt")
         if final or step % args.snapshot_every == 0:
             distill.atomic_save(weights, out / f"step-{step:07d}.pt")
             if validation is not None:

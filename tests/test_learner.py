@@ -65,7 +65,22 @@ def test_selfplay_batches_carry_soft_targets(tmp_path):
     assert torch.allclose(wdl.sum(1), torch.ones(len(rows)))
     value = torch.from_numpy(arrays["root_value"][rows].astype(np.float32))
     result = torch.from_numpy(arrays["result"][rows].astype(np.float32))
-    assert torch.allclose(wdl[:, 0] - wdl[:, 2], 0.75 * result + 0.25 * value, atol=1e-3)
+    # Positions of games stopped by the ply cap learn from the search value alone.
+    capped = torch.from_numpy(arrays["game_capped"][arrays["game"][rows]])
+    weight = torch.where(capped, 0.0, 0.75)
+    assert torch.allclose(wdl[:, 0] - wdl[:, 2], weight * result + (1 - weight) * value, atol=1e-3)
+
+
+def test_capped_games_keep_only_the_search_value(tmp_path):
+    path = tmp_path / "worker-000" / "shard-000000.npz"
+    arrays = _selfplay_shard(path, (8, 9))
+    for capped in (False, True):
+        arrays["capped"] = np.full(len(arrays["result"]), capped)
+        batch = learner.selfplay_batch(arrays, np.arange(6), result_weight=0.75)
+        value = torch.from_numpy(arrays["root_value"][:6].astype(np.float32))
+        result = torch.from_numpy(arrays["result"][:6].astype(np.float32))
+        expected = value if capped else 0.75 * result + 0.25 * value
+        assert torch.allclose(batch["wdl"][:, 0] - batch["wdl"][:, 2], expected, atol=1e-3)
 
 
 def test_merged_batches_pad_to_one_width(tmp_path):
