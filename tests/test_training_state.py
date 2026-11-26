@@ -333,7 +333,7 @@ def test_resume_after_first_snapshot_was_written_but_iteration_was_not_committed
     stats = dict.fromkeys(training.STATS, 0.0)
     stats.update(learner_decisions=1, plies=1, red_wins=1, self_play_games=1, utility_sum=1, utility_squares=1)
     monkeypatch.setattr(training, "collect", lambda *args, **kwargs: ([], {}, list(stats.values())))
-    monkeypatch.setattr(training, "optimize", lambda *args: {})
+    monkeypatch.setattr(training, "optimize", lambda *args, **kwargs: {})
     monkeypatch.setattr(training, "atomic_save", write_then_interrupt)
     args = ["--out", str(tmp_path), "--smoke-model", "--iterations", "1", "--snapshot-every", "1"]
     with pytest.raises(Interrupted):
@@ -413,7 +413,7 @@ def test_legacy_resume_uses_strict_reward_except_explicit_override(tmp_path, mon
         return [], {}, list(stats.values())
 
     monkeypatch.setattr(training, "collect", collect)
-    monkeypatch.setattr(training, "optimize", lambda *args: {})
+    monkeypatch.setattr(training, "optimize", lambda *args, **kwargs: {})
     args = ["--out", str(tmp_path), "--smoke-model"]
     training.main([*args, "--iterations", "1"])
     path = tmp_path / "last.pt"
@@ -519,7 +519,7 @@ def test_alphazero_migration_resets_adam_once_and_requires_matching_resume(tmp_p
     monkeypatch.setattr(training, "collect", lambda *a, **kw: ([], {}, list(stats.values())))
     seen = []
 
-    def optimize(model, optimizer, samples, args, runtime):
+    def optimize(model, optimizer, samples, args, runtime, **kwargs):
         parameter = next(model.parameters())
         state = optimizer.state.get(parameter)
         seen.append((args.algorithm, None if not state else state["step"].item(),

@@ -114,6 +114,7 @@ TRAIN_FLAGS = (
     "algorithm", "az_simulations", "az_opening_plies", "az_c_puct", "az_dirichlet_alpha", "az_dirichlet_fraction",
     "az_temperature", "az_outcome_weight", "az_root_selection", "az_gumbel_candidates", "az_gumbel_scale",
     "az_max_simulations", "az_reanalysis_candidates", "az_reanalysis_simulations", "search_cpu_workers",
+    "az_replay_iterations", "lr_warmup_steps",
     "az_gumbel_c_scale", "inference_batch", "epochs", "lr", "seed", "search_start", "search_fraction",
     "search_targets_per_rank", "search_target_temperature", "search_target_weight",
     "search_candidates", "search_worlds", "search_depth", "recent_fraction", "older_fraction",
@@ -277,7 +278,8 @@ def build_parser() -> argparse.ArgumentParser:
                               search_depth=1, snapshot_every=None, pool_size=None, opponent_cache_size=None,
                               material_iterations=None, az_simulations=None, az_opening_plies=None,
                               az_gumbel_candidates=None, az_max_simulations=None, az_reanalysis_candidates=None,
-                              az_reanalysis_simulations=None, search_cpu_workers=None).items():
+                              az_reanalysis_simulations=None, search_cpu_workers=None,
+                              az_replay_iterations=None, lr_warmup_steps=None).items():
         parser.add_argument(f"--{name.replace('_', '-')}", type=int, default=default)
     for name, default in dict(lr=5e-6, search_fraction=0.1, search_target_temperature=0.1, search_target_weight=0.05,
                               recent_fraction=None, older_fraction=None, target_kl=None, clip=None, entropy=None,

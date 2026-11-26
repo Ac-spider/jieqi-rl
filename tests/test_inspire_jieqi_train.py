@@ -104,6 +104,27 @@ def test_wider_gumbel_profile_reaches_canonical_learner_parser(tmp_path):
         parse_training_args([*flags, "--az-reanalysis-simulations", "64"])
 
 
+def test_learning_rate_ramp_and_replay_window_reach_the_learner(tmp_path):
+    from jieqi_rl.train import parse_training_args
+
+    topology = launch.resolve_topology({}, 1, 8)
+    args = launch.build_parser().parse_args([
+        "--run-dir", str(tmp_path), "--target-iteration", "1383", "--gpus-per-node", "8",
+        "--algorithm", "alphazero", "--az-root-selection", "gumbel", "--lr", "5e-5",
+        "--lr-warmup-steps", "500", "--az-replay-iterations", "4", "--search-cpu-workers", "8",
+    ])
+    flags = get_args_parser().parse_args(launch.training_command(args, topology)[3:]).training_script_args
+    profile = parse_training_args(flags)
+    assert (profile.lr, profile.lr_warmup_steps, profile.az_replay_iterations) == (5e-5, 500, 4)
+    assert profile.search_cpu_workers == 8
+    # Leaving the new settings unset keeps the learner defaults.
+    plain = launch.build_parser().parse_args([
+        "--run-dir", str(tmp_path), "--target-iteration", "1383", "--gpus-per-node", "8", "--algorithm", "alphazero",
+    ])
+    command = launch.training_command(plain, topology)
+    assert "--lr-warmup-steps" not in command and "--az-replay-iterations" not in command
+
+
 @pytest.mark.parametrize(("extra", "match"), [
     ({"RANK": "0"}, "Conflicting node rank"),
     ({"WORLD_SIZE": "7"}, "WORLD_SIZE"),

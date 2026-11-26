@@ -6,7 +6,7 @@ import math
 import os
 import random
 import time
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict, defaultdict, deque
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from itertools import islice
@@ -657,7 +657,25 @@ def critic_aux_loss(prediction, targets, valid, policy_only, real, *, tactical):
     return errors.masked_fill(~mask, 0.).sum()
 
 
-def optimize(network, optimizer, samples: list[Sample], args, runtime):
+@dataclass
+class LinearWarmup:
+    """Move the learning rate linearly from the checkpoint's rate to the requested rate."""
+
+    start: float
+    target: float
+    steps: int
+    taken: int = 0
+
+    def apply(self, optimizer) -> float:
+        self.taken += 1
+        fraction = 1.0 if self.steps <= 0 else min(1.0, self.taken / self.steps)
+        lr = self.start + (self.target - self.start) * fraction
+        for group in optimizer.param_groups:
+            group["lr"] = lr
+        return lr
+
+
+def optimize(network, optimizer, samples: list[Sample], args, runtime, *, warmup: LinearWarmup | None = None):
     network.train()
     az = getattr(args, "algorithm", "ppo") == "alphazero"
     device = runtime.device
@@ -802,6 +820,8 @@ def optimize(network, optimizer, samples: list[Sample], args, runtime):
             reported = runtime.sum(torch.cat((totals.detach(), diagnostics))).tolist()
             if not all(np.isfinite(reported)):
                 raise RuntimeError("Non-finite training statistics or gradients")
+            if warmup is not None:
+                warmup.apply(optimizer)
             optimizer.step()
             metrics += reported[:6]
             optimized_samples += global_count
@@ -851,7 +871,7 @@ def optimize(network, optimizer, samples: list[Sample], args, runtime):
                 search_policy_loss=search_loss_sum / optimized_labels if optimized_labels else None,
                 search_optimizer_labels=optimized_labels,
                 action_q_loss=q_loss_sum / q_sample_count if q_sample_count else None,
-                action_q_rows=q_sample_count,
+                action_q_rows=q_sample_count, learning_rate=optimizer.param_groups[0]["lr"],
                 optimizer_steps=steps, optimizer_samples=optimized_samples, **critic_metrics)
 
 
@@ -1032,13 +1052,19 @@ def train(args):
             network = DistributedDataParallel(model, device_ids=ids)
         optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
         first = 1
+        warmup = None
         if checkpoint:
             if not switching:
                 restore_optimizer(optimizer, checkpoint["optimizer"], model, had_outcome, had_action_q=had_action_q,
                                   had_critic_aux=had_critic_aux,
                                   mapped_checkpoint=args.checkpoint_mmap)
+                saved_lr = optimizer.param_groups[0]["lr"]
+                # A changed rate on restored Adam moments ramps from the saved rate,
+                # and a restart during the ramp resumes from the rate last committed.
+                if args.lr_warmup_steps and saved_lr != args.lr:
+                    warmup = LinearWarmup(saved_lr, args.lr, args.lr_warmup_steps)
             for group in optimizer.param_groups:
-                group["lr"] = args.lr
+                group["lr"] = args.lr if warmup is None else warmup.start
             first = checkpoint["iteration"] + 1
             del checkpoint
         elif runtime.rank == 0:
@@ -1048,6 +1074,9 @@ def train(args):
             dist.barrier()
         memory_backend = runtime.accelerator_memory()
         opponent_cache = OpponentCache(args.opponent_cache_size, config, output, runtime, args.inference_batch)
+        # Search targets stay valid for later updates, so AlphaZero replays the
+        # previous rounds held on this rank. The window refills after a restart.
+        replay: deque[list[Sample]] = deque(maxlen=args.az_replay_iterations - 1)
         for iteration in range(first, args.iterations + 1):
             started = time.monotonic()
             if memory_backend is not None:
@@ -1083,7 +1112,12 @@ def train(args):
                     item.record(*results)
                     league = [total + result for total, result in zip(league, results)]
             optimization_started = time.monotonic()
-            metrics = optimize(network, optimizer, samples, args, runtime)
+            window = len(replay) + 1
+            replayed = [row for cohort in replay for row in cohort]
+            metrics = optimize(network, optimizer, samples + replayed, args, runtime, warmup=warmup)
+            replay.append(samples)
+            replay_samples = runtime.sum(torch.tensor(len(replayed), device=runtime.device))
+            metrics.update(replay_samples=int(replay_samples), replay_window_iterations=window)
             optimization_seconds = time.monotonic() - optimization_started
             checkpoint_started = time.monotonic()
             if iteration % args.snapshot_every == 0:
@@ -1171,7 +1205,8 @@ def train(args):
                         search_depth=args.search_depth, search_target_temperature=args.search_target_temperature,
                     ),
                     optimizer_settings=dict(
-                        lr=args.lr, batch_per_rank=args.batch, nominal_global_batch=args.batch * runtime.world_size,
+                        lr=args.lr, lr_warmup_steps=args.lr_warmup_steps, replay_iterations=args.az_replay_iterations,
+                        batch_per_rank=args.batch, nominal_global_batch=args.batch * runtime.world_size,
                         epochs=args.epochs, clip=args.clip, target_kl=args.target_kl, grad_norm=args.grad_norm,
                         entropy=args.entropy, value_weight=args.value_weight, outcome_weight=args.outcome_weight,
                         gae_lambda=args.gae_lambda, search_target_weight=args.search_target_weight,
@@ -1222,6 +1257,10 @@ def parse_training_args(argv=None):
                         help="refill active slots until the rank's fixed game quota has been admitted")
     parser.add_argument("--search-cpu-workers", type=int, default=1,
                         help="CPU processes per GPU for learner Gumbel search (1 uses in-process search)")
+    parser.add_argument("--az-replay-iterations", type=int, default=1,
+                        help="AlphaZero rounds per update window, the current round plus earlier ones held per rank")
+    parser.add_argument("--lr-warmup-steps", type=int, default=0,
+                        help="optimizer steps to ramp from a resumed checkpoint's learning rate to --lr")
     parser.add_argument("--opponent-cache-size", type=int, default=0,
                         help="number of frozen snapshot actors retained on each rank between rounds")
     parser.add_argument("--checkpoint-mmap", action="store_true",
@@ -1250,6 +1289,10 @@ def parse_training_args(argv=None):
     if args.search_cpu_workers < 1 or (args.search_cpu_workers > 1 and
             (args.algorithm != "alphazero" or args.az_root_selection != "gumbel")):
         parser.error("Parallel search requires a positive worker count and Gumbel AlphaZero")
+    if args.az_replay_iterations < 1 or (args.az_replay_iterations > 1 and args.algorithm != "alphazero"):
+        parser.error("Replay needs a positive window, and windows beyond one round require AlphaZero")
+    if args.lr_warmup_steps < 0:
+        parser.error("Learning rate warmup steps must be nonnegative")
     args.az_tactical_weight = 0.05 if args.critic_aux else 0.
     args.az_material_weight = 0.05 if args.critic_aux else 0.
     args.az_tactical = args.az_upgrade
