@@ -508,3 +508,21 @@ def test_invalid_observer_is_rejected_before_prediction(toy_game):
         search.evaluate([_View(0, turn=1, viewer=0)])
     assert search.evaluate([]) == []
     assert not calls
+
+
+def test_per_root_budgets_cap_fast_roots_and_keep_the_default_elsewhere(toy_game):
+    from jieqi_rl.az_search import RootBudget
+
+    roots = [_View(0, legal_actions=(7, 8, 9, 13)), _View(1, legal_actions=(7, 8, 9, 13))]
+    search = PUCTSearch(_evaluator([], preferred=()), simulations=8, root_selection="gumbel",
+                        gumbel_candidates=4, gumbel_scale=0, rng=Random(3))
+    full, fast = search.evaluate(roots, budgets=[None, RootBudget(2, 2, 2)])
+    assert sum(full.visits) == 8 and sum(visits > 0 for visits in full.visits) == 4
+    assert sum(fast.visits) == 2 and sum(visits > 0 for visits in fast.visits) == 2
+    assert full.policy is not None and fast.policy is not None
+    with pytest.raises(ValueError, match="one entry per root"):
+        search.evaluate(roots, budgets=[None])
+    with pytest.raises(ValueError, match="candidates <= simulations"):
+        search.evaluate(roots[:1], budgets=[RootBudget(2, 3, 3)])
+    with pytest.raises(ValueError, match="Gumbel"):
+        PUCTSearch(_evaluator([]), simulations=4, rng=Random(1)).evaluate(roots[:1], budgets=[RootBudget(2, 1, 2)])

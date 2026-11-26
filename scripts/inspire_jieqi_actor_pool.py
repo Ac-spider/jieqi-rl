@@ -30,7 +30,8 @@ ACTOR_SEARCH_OVERRIDES = dict(
     az_simulations=12, az_gumbel_candidates=3, az_max_simulations=None,
     az_reanalysis_candidates=None, az_reanalysis_simulations=None,
 )
-ROLLOUT_PROFILE_FIELDS = {"code", "games", "inference_batch", "cohorts_per_version", "search_cpu_workers"}
+ROLLOUT_PROFILE_FIELDS = {"code", "games", "inference_batch", "cohorts_per_version", "search_cpu_workers",
+                          "extra_train_flags"}
 LOW_PRIORITY = 1
 EFFECTIVE_LOW = 11
 ACTOR_END = TERMINAL | {"CANCELED", "STOPPED", "COMPLETED"}
@@ -170,7 +171,8 @@ def actor_command(args, entry):
         command.extend(("--cohorts-per-version", str(cohorts)))
     cpu_workers = getattr(args, "search_cpu_workers", 1)
     upgrade, critic_aux = getattr(args, "az_upgrade", False), getattr(args, "critic_aux", False)
-    if upgrade or critic_aux or cpu_workers > 1:
+    extra = shlex.split(getattr(args, "extra_train_flags", None) or "")
+    if upgrade or critic_aux or cpu_workers > 1 or extra:
         command.append("--")
     if cpu_workers > 1:
         command.extend(("--search-cpu-workers", str(cpu_workers)))
@@ -182,6 +184,7 @@ def actor_command(args, entry):
             value = getattr(args, name, default)
             if value is not None:
                 command.extend((f"--{name.replace('_', '-')}", str(value)))
+    command.extend(extra)
     return f"cd -- {shlex.quote(str(bundle / 'repo'))} && exec {shlex.join(command)}"
 
 
@@ -229,6 +232,8 @@ class ActorPool:
                     self.identity[name] = value
         if getattr(args, "critic_aux", False):
             self.identity["critic_aux"] = True
+        if getattr(args, "extra_train_flags", ""):
+            self.identity["extra_train_flags"] = args.extra_train_flags
         adopt_profile = getattr(args, "adopt_rollout_profile", False)
         if adopt_profile and (not args.submit or not args.state.is_file()):
             raise QueueError("Adopting a rollout profile requires --submit and an existing actor ledger")
@@ -516,6 +521,8 @@ def main(argv=None):
                         help="apply new actor launch settings to an existing ledger while keeping all reservations")
     parser.add_argument("--submit", action="store_true", help="permit writes to local state and public LOW actor jobs")
     parser.add_argument("--az-upgrade", action="store_true", help="use the learner's tactical AlphaZero setup")
+    parser.add_argument("--extra-train-flags", default="",
+                        help="further trainer flags for actor collection, as one shell-quoted string")
     parser.add_argument("--critic-aux", action="store_true", help="record targets for the learner's auxiliary critic")
     for name, default in ACTOR_SEARCH_OVERRIDES.items():
         parser.add_argument(f"--{name.replace('_', '-')}", type=int, default=default)

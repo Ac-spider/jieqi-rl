@@ -16,7 +16,7 @@ from .ppo import ActionQTarget, Decision, Sample, SearchTarget
 from .reward import RewardConfig
 
 if TYPE_CHECKING:
-    from .az_search import PUCTSearch, TacticalFactory
+    from .az_search import PUCTSearch, RootBudget, TacticalFactory
     from .game import Game
 
 
@@ -25,9 +25,14 @@ class AlphaZeroRollout:
 
     def __init__(
         self, search: "PUCTSearch", *, opening_plies: int, temperature: float, rng: Random, track_action_q: bool = True,
+        full_fraction: float = 1.0, fast_budget: "RootBudget | None" = None,
     ) -> None:
         if opening_plies < 0 or not isfinite(temperature) or temperature < 0:
             raise ValueError("AlphaZero opening plies and temperature must be nonnegative")
+        if not (isfinite(full_fraction) and 0 < full_fraction <= 1) or (full_fraction < 1 and fast_budget is None):
+            raise ValueError("Playout cap randomization needs a full fraction in (0, 1] and a fast budget")
+        self.full_fraction = full_fraction
+        self.fast_budget = fast_budget
         self.search = search
         self.opening_plies = opening_plies
         self.temperature = temperature
@@ -58,8 +63,14 @@ class AlphaZeroRollout:
             factories["world_factories"] = world_factories
         if tactical_factories is not None:
             factories["tactical_factories"] = tactical_factories
+        full = [True] * len(observations)
+        if self.full_fraction < 1:
+            # KataGo-style playout cap randomization: most moves use a cheap search and
+            # contribute only their game outcome; the rest carry full search policy labels.
+            full = [self.rng.random() < self.full_fraction for _ in observations]
+            factories["budgets"] = [None if is_full else self.fast_budget for is_full in full]
         roots = self.search.evaluate(observations, **factories)
-        for observation, row, root in zip(observations, encoded, roots, strict=True):
+        for observation, row, root, is_full in zip(observations, encoded, roots, full, strict=True):
             legal = observation.legal_actions
             if root.actions != legal or len(root.visits) != len(legal):
                 raise ValueError("AlphaZero root visits must align with the observation's legal actions")
@@ -84,7 +95,9 @@ class AlphaZeroRollout:
                 visited_slots = tuple(slot for slot, visits in enumerate(root.visits) if visits)
                 target = SearchTarget(visited_slots, tuple(root.visits[slot] / total for slot in visited_slots), 1.0)
             q_target = action_q_target_from_search(root.visits, root.action_q) if self.track_action_q else None
-            decisions.append(Decision(row, action, 0.0, root.value, search_target=target, action_q_target=q_target))
+            # A forced or proved root needs no search, so its exact target is always a label.
+            decisions.append(Decision(row, action, 0.0, root.value, search_target=target, action_q_target=q_target,
+                                      full_search=is_full or total == 0))
             visits_by_root.append(root.visits)
         return decisions, visits_by_root
 
@@ -109,6 +122,7 @@ def action_q_target_from_search(
 
 def alphazero_episode_samples(
     decisions: Sequence[Decision], result: int, *, critic_aux: Sequence[CriticAuxTarget | None] | None = None,
+    value_label: bool = True,
 ) -> list[Sample]:
     """Use the exact rules WDL label for the recorded player's complete trajectory."""
     if result not in (-1, 0, 1):
@@ -117,7 +131,7 @@ def alphazero_episode_samples(
         raise ValueError("AlphaZero learner decisions must all have root search targets")
     target = RewardConfig().target(result)
     labels = (None,) * len(decisions) if critic_aux is None else critic_aux
-    return [Sample(decision, 0.0, target, result, critic_aux=label)
+    return [Sample(decision, 0.0, target, result, critic_aux=label, value_label=value_label)
             for decision, label in zip(decisions, labels, strict=True)]
 
 
@@ -231,6 +245,8 @@ class RolloutBatch:
     tactical_mask: Tensor | None = None
     material_targets: Tensor | None = None
     material_mask: Tensor | None = None
+    no_policy: Tensor | None = None  # Fast-search rows: train value heads only.
+    no_value: Tensor | None = None  # Rows against frozen opponents: train policy heads only.
 
     @classmethod
     def from_samples(cls, samples: Sequence[Sample], device: torch.device | str) -> "RolloutBatch":
@@ -239,6 +255,8 @@ class RolloutBatch:
             raise ValueError("At least one PPO sample is required")
         decisions = [row.decision for row in samples]
         policy_only = [row.policy_only for row in samples]
+        no_policy = [not decision.full_search for decision in decisions]
+        no_value = [not row.value_label for row in samples]
         tactical_targets = tactical_mask = material_targets = material_mask = None
         if any(row.critic_aux is not None for row in samples):
             tactical_targets, tactical_mask = _pack_critic_labels(samples, "tactical", TACTICAL_WIDTH, device)
@@ -255,6 +273,8 @@ class RolloutBatch:
             policy_only=torch.tensor(policy_only, dtype=torch.bool).to(device) if any(policy_only) else None,
             tactical_targets=tactical_targets, tactical_mask=tactical_mask,
             material_targets=material_targets, material_mask=material_mask,
+            no_policy=torch.tensor(no_policy, dtype=torch.bool).to(device) if any(no_policy) else None,
+            no_value=torch.tensor(no_value, dtype=torch.bool).to(device) if any(no_value) else None,
         )
 
     def index_select(self, indices: Tensor) -> "RolloutBatch":
@@ -273,4 +293,6 @@ class RolloutBatch:
             tactical_mask=_optional_rows(self.tactical_mask, indices),
             material_targets=_optional_rows(self.material_targets, indices),
             material_mask=_optional_rows(self.material_mask, indices),
+            no_policy=_optional_rows(self.no_policy, indices),
+            no_value=_optional_rows(self.no_value, indices),
         )

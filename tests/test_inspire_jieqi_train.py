@@ -234,3 +234,23 @@ def test_native_build_is_node_local_and_refuses_unpinned_input(tmp_path, monkeyp
     with pytest.raises(ValueError, match="offline build"):
         launch.prepare_referee(args, tmp_path, {})
     assert len(calls) == 4  # No bootstrap or subprocess smoke starts for the mismatched revision.
+
+
+def test_selfplay_labels_resignation_and_playout_caps_reach_the_learner(tmp_path):
+    from jieqi_rl.train import parse_training_args
+
+    topology = launch.resolve_topology({}, 1, 8)
+    args = launch.build_parser().parse_args([
+        "--run-dir", str(tmp_path), "--target-iteration", "1383", "--gpus-per-node", "8",
+        "--algorithm", "alphazero", "--az-root-selection", "gumbel", "--az-replay-iterations", "4",
+        "--az-full-search-fraction", "0.25", "--az-fast-simulations", "16", "--az-fast-candidates", "4",
+        "--az-self-play-values", "--az-replay-persist", "--az-resign-threshold", "-0.9",
+        "--az-resign-plies", "3", "--az-resign-check-fraction", "0.1",
+        "--recent-fraction", "0.05", "--older-fraction", "0.03",
+    ])
+    flags = get_args_parser().parse_args(launch.training_command(args, topology)[3:]).training_script_args
+    profile = parse_training_args(flags)
+    assert (profile.az_full_search_fraction, profile.az_fast_simulations, profile.az_fast_candidates) == (0.25, 16, 4)
+    assert profile.az_self_play_values and profile.az_replay_persist
+    assert (profile.az_resign_threshold, profile.az_resign_plies, profile.az_resign_check_fraction) == (-0.9, 3, 0.1)
+    assert (profile.recent_fraction, profile.older_fraction) == (0.05, 0.03)

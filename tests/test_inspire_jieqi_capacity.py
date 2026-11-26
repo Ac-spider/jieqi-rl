@@ -282,3 +282,12 @@ def test_handoff_keeps_the_learner_rate_ramp_and_replay_window(watch):
     vars(watcher.args).update(lr=None, lr_warmup_steps=None, az_replay_iterations=None)
     command = capacity.candidate_command(watcher.args, dict(nodes=2, gate="/inspire/test/gate", expires=1500))
     assert "--lr" not in command and "--az-replay-iterations" not in command
+
+
+def test_handoff_appends_extra_launcher_flags(watch):
+    watcher, _, _ = watch
+    vars(watcher.args).update(algorithm="alphazero", az_root_selection="gumbel", az_simulations=48,
+                              az_gumbel_candidates=8, az_gumbel_c_scale=0.25, global_games=5120,
+                              extra_train_flags="--az-self-play-values --recent-fraction 0.05")
+    command = capacity.candidate_command(watcher.args, dict(nodes=2, gate="/inspire/test/gate", expires=1500))
+    assert command.endswith("--az-self-play-values --recent-fraction 0.05")

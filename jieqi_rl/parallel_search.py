@@ -14,7 +14,9 @@ from typing import Protocol
 
 import numpy as np
 
-from .az_search import GumbelQuality, PUCTSearch, SearchResult, TacticalFactory, WorldFactory, _matching_observations
+from .az_search import (
+    GumbelQuality, PUCTSearch, RootBudget, SearchResult, TacticalFactory, WorldFactory, _matching_observations,
+)
 from .game import Game, Observation
 from .model import EncodedObservation, encode_observation
 
@@ -72,7 +74,7 @@ def _lane(connection: Connection, settings: dict, seed: str) -> None:
                 continue
             if tag != "evaluate":
                 raise RuntimeError(f"unexpected search driver request {tag!r}")
-            views, root_rows, tactical = payload
+            views, root_rows, tactical, budgets = payload
             root_offset = 0
             search.root_evaluator = explicit_root_predictions if root_rows is not None else None
             with ExitStack() as stack:
@@ -81,9 +83,10 @@ def _lane(connection: Connection, settings: dict, seed: str) -> None:
                     # resampled public state for both tactics and leaf search.
                     games = [stack.enter_context(Game.from_observation(view, replay_rng)) for view in views]
                     results = search.evaluate(views, world_factories=[game.redeal for game in games],
-                                              tactical_factories=[game.tactical_outcomes for game in games])
+                                              tactical_factories=[game.tactical_outcomes for game in games],
+                                              budgets=budgets)
                 else:
-                    results = search.evaluate(views)
+                    results = search.evaluate(views, budgets=budgets)
             connection.send(("result", results, search.last_cache_hits))
     except EOFError:
         return
@@ -260,12 +263,13 @@ class ParallelPUCTSearch:
     def evaluate(
         self, observations: Sequence[Observation], *, world_factories: Sequence[WorldFactory] | None = None,
         tactical_factories: Sequence[TacticalFactory] | None = None,
+        budgets: Sequence[RootBudget | None] | None = None,
     ) -> list[SearchResult]:
         if self._closed:
             raise RuntimeError("search worker pool is closed")
         if self.workers == 1:
             result = self.search.evaluate(observations, world_factories=world_factories,
-                                          tactical_factories=tactical_factories)
+                                          tactical_factories=tactical_factories, budgets=budgets)
             self.last_network_batches = self.search.last_network_batches
             self.last_network_rows = self.search.last_network_rows
             self.last_cache_hits = self.search.last_cache_hits
@@ -289,6 +293,8 @@ class ParallelPUCTSearch:
                 if (not isinstance(game, Game) or getattr(factory, "__func__", None) is not Game.tactical_outcomes
                         or not _matching_observations(view, game.observe())):
                     raise ValueError("parallel tactical search requires the matching bound Game.tactical_outcomes")
+        if budgets is not None and len(budgets) != len(observations):
+            raise ValueError("budgets must supply one entry per root")
         if not observations:
             return []
 
@@ -301,7 +307,8 @@ class ParallelPUCTSearch:
             for index, (_, peer) in enumerate(self._lanes[:chunks]):
                 start, end = index * len(observations) // chunks, (index + 1) * len(observations) // chunks
                 roots = root_predictions[start:end] if root_predictions is not None else None
-                peer.send(("evaluate", observations[start:end], roots, tactical_factories is not None))
+                peer.send(("evaluate", observations[start:end], roots, tactical_factories is not None,
+                           None if budgets is None else list(budgets[start:end])))
                 active[peer] = index
             while active:
                 ready = self._wait(active, self.worker_timeout, required=True)

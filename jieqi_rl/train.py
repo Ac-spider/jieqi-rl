@@ -17,7 +17,7 @@ import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 
-from .az_search import PUCTSearch
+from .az_search import PUCTSearch, RootBudget
 from .critic_labels import CriticTrace, visible_material
 from .diagnostics import POLICY_TOTALS, WDL_TOTALS, policy_rows, summarize_policy, summarize_wdl, wdl_totals
 from .game import Game
@@ -56,7 +56,11 @@ STATS = (
     f"policy/{phase}/{field}" for phase in POLICY_PHASES for field in POLICY_TOTALS
 ) + tuple(f"wdl/{field}" for field in WDL_TOTALS) + tuple(f"length/{plies}" for plies in range(GAME_LENGTH_LIMIT + 1)) + tuple(
     f"gumbel/{name}" for name in GUMBEL_STATS
+) + (
+    # Appended last: shards from older actors carry a prefix of this tuple.
+    "az_full_roots", "value_labeled_decisions", "resigned_games", "resign_check_games", "resign_false_positives",
 )
+MIN_SHARD_STATS = STATS.index("az_full_roots")
 DEFAULT_REWARD_SETTINGS = dict(shaping=1.0, draw_margin=1.0, draw_reward=0.0, material_iterations=100)
 STRICT_REWARD_SETTINGS = dict(shaping=0.0, draw_margin=0.0, draw_reward=0.0, material_iterations=0)
 
@@ -118,10 +122,21 @@ class Episode:
     plies: int = 0
     critic_trace: CriticTrace | None = None
     critic_decision_plies: tuple[list[int], list[int]] = field(default_factory=lambda: ([], []))
+    resign_allowed: bool = False
+    resigned: int | None = None  # Color that resigned.
+    would_resign: int | None = None  # First color that crossed the threshold in a no-resign check game.
+    low_value_streak: list[int] = field(default_factory=lambda: [0, 0])
 
     @property
     def learner_turn(self) -> bool:
         return self.opponent is None or self.game.turn == self.learner_color
+
+    @property
+    def result(self) -> int | None:
+        """Red's rules outcome, or the loss of the color that resigned."""
+        if self.resigned is not None:
+            return -1 if self.resigned == 0 else 1
+        return self.game.outcome
 
 
 def atomic_save(payload, path: Path):
@@ -399,11 +414,16 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
     if az:
         prefix = f"{args.seed}/{iteration}/{runtime.rank}"
         search_policy = puct_search(learner, args, random.Random(f"puct/{prefix}"), learner=True)
+        full_fraction = getattr(args, "az_full_search_fraction", 1.0)
         az_rollout = AlphaZeroRollout(
             search_policy, track_action_q=args.az_q_weight > 0,
             opening_plies=args.az_opening_plies, temperature=args.az_temperature,
-            rng=random.Random(f"az-moves/{prefix}"),
+            rng=random.Random(f"az-moves/{prefix}"), full_fraction=full_fraction,
+            fast_budget=None if full_fraction >= 1 else RootBudget(
+                args.az_fast_simulations, args.az_fast_candidates, args.az_fast_simulations),
         )
+    resign_threshold = getattr(args, "az_resign_threshold", None) if az else None
+    resign_rng = random.Random(f"resign/{args.seed}/{iteration}/{runtime.rank}")
     if opponent_cache is None:
         opponent_cache = OpponentCache(0, config, output, runtime, args.inference_batch)
     searchers = {}
@@ -432,7 +452,11 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
             opponent = snapshot.iteration if snapshot is not None else None
             use_search = search and opponent is not None and opponents[opponent].has_rules_value
             trace = CriticTrace() if az and config.critic_aux else None
-            episodes.append(Episode(Game(seed), opponent, learner_color, use_search, critic_trace=trace))
+            # Self-play only. A held-out share never resigns, to measure false positives.
+            resign_allowed = (resign_threshold is not None and opponent is None
+                              and resign_rng.random() >= args.az_resign_check_fraction)
+            episodes.append(Episode(Game(seed), opponent, learner_color, use_search, critic_trace=trace,
+                                    resign_allowed=resign_allowed))
 
         # The referee holds the GIL for most of a ply, so games advance in a plain loop.
         capacity = args.active_games_per_rank or args.games_per_rank
@@ -483,7 +507,9 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
                     stats["az_visited_moves"] += len(weights)
                     stats["az_target_entropy"] -= sum(weight * math.log(weight) for weight in target if weight)
                     stats["az_target_top_share"] += max(target)
-                    if reanalysis_pool is not None and total and active[episode_index].opponent is None:
+                    stats["az_full_roots"] += decision.full_search
+                    if (reanalysis_pool is not None and total and decision.full_search
+                            and active[episode_index].opponent is None):
                         reanalysis_pool.consider(view, decision, visits)
                 stats["rollout_seconds_search"] += time.monotonic() - started
             for index, decision in zip(learner_batch, decisions, strict=True):
@@ -491,6 +517,15 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
                 observation = observations[index]
                 episode = active[index]
                 episode.decisions[observation.turn].append(decision)
+                if resign_threshold is not None and episode.opponent is None:
+                    mover = observation.turn
+                    streak = episode.low_value_streak
+                    streak[mover] = streak[mover] + 1 if decision.value < resign_threshold else 0
+                    if streak[mover] >= args.az_resign_plies:
+                        if episode.resign_allowed:
+                            episode.resigned = mover
+                        elif episode.would_resign is None:
+                            episode.would_resign = mover
                 if episode.critic_trace is not None:
                     episode.critic_decision_plies[observation.turn].append(episode.plies)
                 if teacher is not None:
@@ -526,13 +561,15 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
                     actions[index] = action
             started = time.monotonic()
             for episode, observation, action in zip(active, observations, actions, strict=True):
+                if episode.resigned is not None:
+                    continue
                 if episode.critic_trace is not None:
                     episode.critic_trace.record(visible_material(observation.board), captured=observation.board[action % 90])
                 episode.game.step(action)
                 episode.plies += 1
             stats["rollout_seconds_move"] += time.monotonic() - started
             stats["plies"] += len(active)
-            active = [episode for episode in active if episode.game.outcome is None]
+            active = [episode for episode in active if episode.result is None]
             active.extend(islice(pending, capacity - len(active)))
 
         if teacher is not None:
@@ -542,8 +579,14 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
         started = time.monotonic()
         samples = []
         for episode in episodes:
-            result = episode.game.outcome
+            result = episode.result
             lead = true_material_lead(episode.game.truth)  # Red's view, like the result.
+            if episode.resigned is not None:
+                stats["resigned_games"] += 1
+            if episode.would_resign is not None:
+                stats["resign_check_games"] += 1
+                stats["resign_false_positives"] += (result if episode.would_resign == 0 else -result) >= 0
+            value_label = episode.opponent is None or not getattr(args, "az_self_play_values", False)
             stats[("black_wins", "draws", "red_wins")[result + 1]] += 1
             stats[f"length/{min(episode.plies, GAME_LENGTH_LIMIT)}"] += 1
             if episode.critic_trace is not None or not result:
@@ -557,11 +600,14 @@ def collect(model, config, pool, output, args, runtime, iteration, reward: Rewar
             for color, decisions in enumerate(episode.decisions):
                 actor_result, actor_lead = (result, lead) if color == 0 else (-result, -lead)
                 if az:
-                    critic_aux = None if episode.critic_trace is None else [
+                    # A resignation is not a rules terminal, so its short-horizon events are unknown.
+                    critic_aux = None if episode.critic_trace is None or episode.resigned is not None else [
                         episode.critic_trace.targets(ply, color, result)
                         for ply in episode.critic_decision_plies[color]
                     ]
-                    samples.extend(alphazero_episode_samples(decisions, actor_result, critic_aux=critic_aux))
+                    samples.extend(alphazero_episode_samples(decisions, actor_result, critic_aux=critic_aux,
+                                                             value_label=value_label))
+                    stats["value_labeled_decisions"] += len(decisions) if value_label else 0
                 else:
                     target = reward.target(actor_result, actor_lead)
                     samples.extend(episode_samples(decisions, target, args.gae_lambda, reward, result=actor_result))
@@ -625,8 +671,16 @@ def balanced_optimizer_batches(rank_sizes, batch_size):
     return bounds, global_counts
 
 
-def _critic_mask(mask, policy_only):
-    return mask if policy_only is None else mask & ~policy_only[:, None]
+def _critic_mask(mask, excluded):
+    return mask if excluded is None else mask & ~excluded[:, None]
+
+
+def _value_excluded(batch):
+    """Rows whose realized outcomes are not self-play labels: reanalysis and frozen-opponent games."""
+    no_value = getattr(batch, "no_value", None)
+    if batch.policy_only is None:
+        return no_value
+    return batch.policy_only if no_value is None else batch.policy_only | no_value
 
 
 def critic_aux_statistics(rollout):
@@ -635,19 +689,19 @@ def critic_aux_statistics(rollout):
     tactical_positives = rollout.advantages.new_zeros(3)
     material_counts = rollout.advantages.new_zeros(2)
     if rollout.tactical_mask is not None:
-        mask = _critic_mask(rollout.tactical_mask, rollout.policy_only)
+        mask = _critic_mask(rollout.tactical_mask, _value_excluded(rollout))
         tactical_counts = mask.sum(dim=0)
         tactical_positives = rollout.tactical_targets.masked_fill(~mask, 0.).sum(dim=0)
     if rollout.material_mask is not None:
-        material_counts = _critic_mask(rollout.material_mask, rollout.policy_only).sum(dim=0)
+        material_counts = _critic_mask(rollout.material_mask, _value_excluded(rollout)).sum(dim=0)
     return torch.cat((tactical_counts, tactical_positives, material_counts)).tolist()
 
 
-def critic_aux_loss(prediction, targets, valid, policy_only, real, *, tactical):
+def critic_aux_loss(prediction, targets, valid, excluded, real, *, tactical):
     """Summed masked auxiliary loss, connected even if this rank has no targets."""
     if targets is None:
         return prediction[:, :0].float().sum()
-    mask = _critic_mask(valid[:real], None if policy_only is None else policy_only[:real])
+    mask = _critic_mask(valid[:real], None if excluded is None else excluded[:real])
     prediction = prediction[:real].float().masked_fill(~mask, 0.)
     targets = targets[:real].float().masked_fill(~mask, 0.)
     if tactical:
@@ -689,12 +743,19 @@ def optimize(network, optimizer, samples: list[Sample], args, runtime, *, warmup
     material_weight = getattr(args, "az_material_weight", 0.)
     use_aux = az and (tactical_weight > 0 or material_weight > 0)
     local_aux = critic_aux_statistics(rollout) if use_aux else []
-    rank_data = runtime.gather([time.monotonic() - packing_started, len(samples), labeled, *local_aux])
+    fast_rows = 0 if rollout.no_policy is None else int(rollout.no_policy.sum())
+    opponent_rows = 0 if rollout.no_value is None else int(rollout.no_value.sum())
+    rank_data = runtime.gather([time.monotonic() - packing_started, len(samples), labeled, fast_rows, opponent_rows,
+                                *local_aux])
     rank_sizes = [int(row[1]) for row in rank_data]
     total_rows = sum(rank_sizes)
     label_fraction = sum(row[2] for row in rank_data) / total_rows
+    # Each head is normalized by its own global label density, as the auxiliary heads are,
+    # so fast-search and opponent rows do not shrink the policy or value gradients.
+    policy_density = max(0.05, 1 - sum(row[3] for row in rank_data) / total_rows)
+    value_density = max(0.05, 1 - sum(row[4] for row in rank_data) / total_rows)
     if use_aux:
-        global_aux = np.asarray([row[3:] for row in rank_data]).sum(axis=0)
+        global_aux = np.asarray([row[5:] for row in rank_data]).sum(axis=0)
         tactical_counts, tactical_positives, material_counts = np.split(global_aux, (3, 6))
         tactical_fraction = float(tactical_counts.sum()) / total_rows
         material_fraction = float(material_counts.sum()) / total_rows
@@ -754,14 +815,21 @@ def optimize(network, optimizer, samples: list[Sample], args, runtime, *, warmup
                     logits, true_wdl.float(), targets.slots, targets.probabilities, batch.outcome_classes,
                     include_target_kl=True,
                 )
-                policy = policy_ce[:real].sum()
-                outcome = outcome_ce[:real].sum()
-                target_kl_sum = target_kl[:real].sum()
+                policy_ce, target_kl, outcome_ce = policy_ce[:real], target_kl[:real], outcome_ce[:real]
+                fast = None if batch.no_policy is None else batch.no_policy[:real]
+                if fast is not None:
+                    policy_ce = policy_ce.masked_fill(fast, 0.)
+                    target_kl = target_kl.masked_fill(fast, 0.)
+                excluded = _value_excluded(batch)
+                if excluded is not None:
+                    outcome_ce = outcome_ce.masked_fill(excluded[:real], 0.)
+                policy = policy_ce.sum()
+                outcome = outcome_ce.sum()
+                target_kl_sum = target_kl.sum()
                 if batch.policy_only is not None:
                     historical = batch.policy_only[:real]
-                    policy = policy - 0.75 * policy_ce[:real].masked_fill(~historical, 0.).sum()
-                    target_kl_sum = target_kl_sum - 0.75 * target_kl[:real].masked_fill(~historical, 0.).sum()
-                    outcome = outcome_ce[:real].masked_fill(historical, 0.).sum()
+                    policy = policy - 0.75 * policy_ce.masked_fill(~historical, 0.).sum()
+                    target_kl_sum = target_kl_sum - 0.75 * target_kl.masked_fill(~historical, 0.).sum()
                 if use_q:
                     q_predictions = outputs[3].float()
                     q_targets = batch.action_q_targets
@@ -774,9 +842,13 @@ def optimize(network, optimizer, samples: list[Sample], args, runtime, *, warmup
                         if batch.policy_only is not None:
                             q_ce = q_ce.masked_fill(historical, 0.)
                             annotation = annotation & ~historical
+                        if fast is not None:
+                            q_ce = q_ce.masked_fill(fast, 0.)
+                            annotation = annotation & ~fast
                         q_loss = q_ce.sum()
                         q_count = annotation.sum().to(logits.dtype)
-                loss = policy + args.az_outcome_weight * outcome + args.az_q_weight * q_loss
+                loss = ((policy + args.az_q_weight * q_loss) / policy_density
+                        + args.az_outcome_weight * outcome / value_density)
                 totals = torch.stack((policy, zero, zero, target_kl_sum, zero, outcome))
                 auxiliary = policy
                 batch_labels = logits.new_tensor(real)
@@ -792,11 +864,11 @@ def optimize(network, optimizer, samples: list[Sample], args, runtime, *, warmup
             if use_aux:
                 tactical_prediction, material_prediction = outputs[-2:]
                 tactical_loss = critic_aux_loss(
-                    tactical_prediction, batch.tactical_targets, batch.tactical_mask, batch.policy_only,
+                    tactical_prediction, batch.tactical_targets, batch.tactical_mask, _value_excluded(batch),
                     real, tactical=True,
                 )
                 material_loss = critic_aux_loss(
-                    material_prediction, batch.material_targets, batch.material_mask, batch.policy_only,
+                    material_prediction, batch.material_targets, batch.material_mask, _value_excluded(batch),
                     real, tactical=False,
                 )
                 # Use each head's global label density to keep sparse updates
@@ -845,6 +917,11 @@ def optimize(network, optimizer, samples: list[Sample], args, runtime, *, warmup
         if stop:
             break
     policy, value, entropy, kl, clipped, outcome = (metrics / optimized_samples).tolist()
+    label_metrics = {}
+    if az:
+        # Report losses per labeled row rather than per optimized row.
+        policy, kl, outcome = policy / policy_density, kl / policy_density, outcome / value_density
+        label_metrics = dict(policy_label_fraction=policy_density, value_label_fraction=value_density)
     critic_metrics = {}
     if use_aux:
         # AlphaZero consumes every row in every configured epoch.
@@ -872,7 +949,7 @@ def optimize(network, optimizer, samples: list[Sample], args, runtime, *, warmup
                 search_optimizer_labels=optimized_labels,
                 action_q_loss=q_loss_sum / q_sample_count if q_sample_count else None,
                 action_q_rows=q_sample_count, learning_rate=optimizer.param_groups[0]["lr"],
-                optimizer_steps=steps, optimizer_samples=optimized_samples, **critic_metrics)
+                optimizer_steps=steps, optimizer_samples=optimized_samples, **label_metrics, **critic_metrics)
 
 
 def summarize(stats: dict, league: list[int]) -> dict:
@@ -975,6 +1052,42 @@ def gumbel_quality_summary(stats):
     )
 
 
+def _replay_round(path: Path, rank: int) -> int | None:
+    parts = path.name.removesuffix(".npz").split("-")
+    if len(parts) != 4 or parts[0] != "iteration" or parts[2] != "shard" or not (parts[1] + parts[3]).isdigit():
+        return None
+    return int(parts[1]) if int(parts[3]) == rank else None
+
+
+def restore_replay(replay: deque, directory: Path, first: int, rank: int) -> int:
+    """Reload committed rounds before ``first``; drop rounds written by an uncommitted attempt."""
+    from .actor_shards import load_shard
+
+    rounds = []
+    for path in sorted(directory.glob("iteration-*-shard-*.npz")) if directory.is_dir() else []:
+        iteration = _replay_round(path, rank)
+        if iteration is None:
+            continue
+        if iteration >= first:
+            path.unlink(missing_ok=True)
+        elif iteration >= first - replay.maxlen:
+            rounds.append(iteration)
+    for iteration in sorted(rounds):
+        replay.append(load_shard(directory, iteration, rank)[0])
+    return sum(len(cohort) for cohort in replay)
+
+
+def persist_replay(directory: Path, iteration: int, rank: int, samples: list[Sample], keep: int) -> None:
+    """Write this round before its checkpoint commits, keeping the newest ``keep`` rounds."""
+    from .actor_shards import prune_actor_shards, publish_shard
+
+    rows = [row for row in samples if not row.policy_only]
+    if rows:
+        publish_shard(directory, iteration, rank, rows, {}, [0.0])
+    if iteration - keep >= 0:
+        prune_actor_shards(directory, iteration - keep)
+
+
 def include_actor_shards(path, iteration, samples, scores, stats, runtime):
     from .actor_shards import load_shard, ready_shards
 
@@ -984,8 +1097,9 @@ def include_actor_shards(path, iteration, samples, scores, stats, runtime):
         dist.broadcast_object_list(selections, src=0, device=runtime.device)
     for shard_id in selections[0][runtime.rank::runtime.world_size]:
         external, opponents, counts = load_shard(path, iteration, shard_id)
-        if set(opponents) != set(scores) or len(counts) != len(STATS):
+        if set(opponents) != set(scores) or not MIN_SHARD_STATS <= len(counts) <= len(STATS):
             raise ValueError(f"Actor shard {shard_id} has incompatible league or rollout statistics")
+        counts = list(counts) + [0.0] * (len(STATS) - len(counts))
         samples.extend(external)
         for opponent, results in opponents.items():
             for index, value in enumerate(results):
@@ -1077,6 +1191,9 @@ def train(args):
         # Search targets stay valid for later updates, so AlphaZero replays the
         # previous rounds held on this rank. The window refills after a restart.
         replay: deque[list[Sample]] = deque(maxlen=args.az_replay_iterations - 1)
+        replay_dir = (output / "replay" / f"rank-{runtime.rank:03d}"
+                      if getattr(args, "az_replay_persist", False) and replay.maxlen else None)
+        restored_replay = restore_replay(replay, replay_dir, first, runtime.rank) if replay_dir is not None else 0
         for iteration in range(first, args.iterations + 1):
             started = time.monotonic()
             if memory_backend is not None:
@@ -1118,6 +1235,11 @@ def train(args):
             replay.append(samples)
             replay_samples = runtime.sum(torch.tensor(len(replayed), device=runtime.device))
             metrics.update(replay_samples=int(replay_samples), replay_window_iterations=window)
+            if replay_dir is not None:
+                save_started = time.monotonic()
+                persist_replay(replay_dir, iteration, runtime.rank, samples, replay.maxlen)
+                metrics.update(replay_save_seconds=time.monotonic() - save_started,
+                               replay_restored_samples=restored_replay if iteration == first else 0)
             optimization_seconds = time.monotonic() - optimization_started
             checkpoint_started = time.monotonic()
             if iteration % args.snapshot_every == 0:
@@ -1171,6 +1293,13 @@ def train(args):
                     gumbel_c_scale=args.az_gumbel_c_scale if args.az_root_selection == "gumbel" else None,
                     paired_layout_quality=gumbel_quality_summary(stats_by_name),
                     warm_started_from_ppo=switching and iteration == first,
+                    full_search_fraction=stats_by_name["az_full_roots"] / roots,
+                    value_labeled_fraction=stats_by_name["value_labeled_decisions"] / max(1, stats_by_name["learner_decisions"]),
+                    resigned_games=int(stats_by_name["resigned_games"]),
+                    resign_check_games=int(stats_by_name["resign_check_games"]),
+                    resign_false_positives=int(stats_by_name["resign_false_positives"]),
+                    resign_false_positive_rate=(stats_by_name["resign_false_positives"] / stats_by_name["resign_check_games"]
+                                                if stats_by_name["resign_check_games"] else None),
                 )
                 memory = {} if memory_backend is None else dict(
                     accelerator_peak_allocated_mib_by_rank=[item[3] for item in measurements],
@@ -1261,6 +1390,20 @@ def parse_training_args(argv=None):
                         help="AlphaZero rounds per update window, the current round plus earlier ones held per rank")
     parser.add_argument("--lr-warmup-steps", type=int, default=0,
                         help="optimizer steps to ramp from a resumed checkpoint's learning rate to --lr")
+    parser.add_argument("--az-replay-persist", action="store_true",
+                        help="store each rank's replay rounds in the run directory so a restart keeps the window")
+    parser.add_argument("--az-full-search-fraction", type=float, default=1.0,
+                        help="share of learner moves searched with the full budget and used as policy labels")
+    parser.add_argument("--az-fast-simulations", type=int, default=16,
+                        help="Gumbel simulations for the remaining, value-only moves")
+    parser.add_argument("--az-fast-candidates", type=int, default=4)
+    parser.add_argument("--az-self-play-values", action="store_true",
+                        help="train outcome and critic heads only on self-play games")
+    parser.add_argument("--az-resign-threshold", type=float,
+                        help="self-play resignation below this root value for --az-resign-plies own moves")
+    parser.add_argument("--az-resign-plies", type=int, default=3)
+    parser.add_argument("--az-resign-check-fraction", type=float, default=0.1,
+                        help="self-play games that never resign, used to measure false resignations")
     parser.add_argument("--opponent-cache-size", type=int, default=0,
                         help="number of frozen snapshot actors retained on each rank between rounds")
     parser.add_argument("--checkpoint-mmap", action="store_true",
@@ -1293,6 +1436,18 @@ def parse_training_args(argv=None):
         parser.error("Replay needs a positive window, and windows beyond one round require AlphaZero")
     if args.lr_warmup_steps < 0:
         parser.error("Learning rate warmup steps must be nonnegative")
+    if not (math.isfinite(args.az_full_search_fraction) and 0 < args.az_full_search_fraction <= 1):
+        parser.error("The full-search fraction must lie in (0, 1]")
+    if args.az_full_search_fraction < 1 and (
+            args.algorithm != "alphazero" or args.az_root_selection != "gumbel"
+            or not 1 <= args.az_fast_candidates <= args.az_fast_simulations):
+        parser.error("Playout cap randomization requires Gumbel AlphaZero and 1 <= fast candidates <= fast simulations")
+    if (args.az_self_play_values or args.az_replay_persist) and args.algorithm != "alphazero":
+        parser.error("Self-play value labels and persistent replay require AlphaZero")
+    if args.az_resign_threshold is not None and (
+            args.algorithm != "alphazero" or not -1 < args.az_resign_threshold < 0 or args.az_resign_plies < 1
+            or not 0 <= args.az_resign_check_fraction < 1):
+        parser.error("Resignation needs AlphaZero, a threshold in (-1, 0), positive plies and a check fraction in [0, 1)")
     args.az_tactical_weight = 0.05 if args.critic_aux else 0.
     args.az_material_weight = 0.05 if args.critic_aux else 0.
     args.az_tactical = args.az_upgrade

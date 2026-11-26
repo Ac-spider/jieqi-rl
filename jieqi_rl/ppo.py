@@ -61,6 +61,9 @@ class Decision:
     outcome_log_probs: tuple[float, float, float] | None = None
     search_target: SearchTarget | None = None
     action_q_target: ActionQTarget | None = None
+    # Playout cap randomization: a fast search still chooses the move, but only a full
+    # search budget produces a policy and action Q label.
+    full_search: bool = True
 
 
 @dataclass(slots=True)
@@ -71,6 +74,8 @@ class Sample:
     result: int  # Rules outcome from this player's view, independent of shaping.
     policy_only: bool = False  # Historical reanalysis has no current-trajectory outcome label.
     critic_aux: CriticAuxTarget | None = None
+    # Only self-play outcomes describe play against the current policy, which search assumes.
+    value_label: bool = True
 
 
 def episode_samples(

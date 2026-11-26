@@ -20,6 +20,8 @@ from .ppo import ActionQTarget, Decision, Sample, SearchTarget
 _BASE_VERSION = 1
 _ACTION_Q_VERSION = 2
 _CRITIC_VERSION = 3
+# Version 4 always writes the Q and critic layouts so the training labels have one schema.
+_LABEL_VERSION = 4
 _SHARD_NAME = re.compile(r"iteration-(\d{8,})-shard-(\d{8,})\.npz")
 # Observation bytes are compact; use little-endian numeric fields for interchange.
 _ARRAYS = {
@@ -45,8 +47,10 @@ _Q_FIELDS = _FIELDS | set(_Q_ARRAYS) | {"action_q_slots_offsets"}
 # NaN denotes an unavailable target; finite floats preserve label precision.
 _CRITIC_ARRAYS = {"critic_tactical": ("<f8", (TACTICAL_WIDTH,)),
                   "critic_material": ("<f8", (len(MATERIAL_HORIZONS),))}
+_LABEL_ARRAYS = {"full_search": ("?", ()), "value_label": ("?", ())}
 _VERSION_FIELDS = {
     _BASE_VERSION: _FIELDS, _ACTION_Q_VERSION: _Q_FIELDS, _CRITIC_VERSION: _Q_FIELDS | set(_CRITIC_ARRAYS),
+    _LABEL_VERSION: _Q_FIELDS | set(_CRITIC_ARRAYS) | set(_LABEL_ARRAYS),
 }
 
 
@@ -157,18 +161,15 @@ def _encode(iteration, shard_id, samples: Sequence[Sample], scores, stats) -> di
         "legal": [row.legal_actions for row in encoded],
         "search_slots": [target.slots if target is not None else () for target in search],
     }
-    version = _BASE_VERSION
-    has_critic = any(target is not None for target in critic)
-    if has_critic or any(target is not None for target in action_q):
-        version = _ACTION_Q_VERSION
-        ragged["action_q_slots"] = [target.slots if target is not None else () for target in action_q]
-    if has_critic:
-        version = _CRITIC_VERSION
-        for name, (dtype, (width,)) in _CRITIC_ARRAYS.items():
-            attribute = name.removeprefix("critic_")
-            data[name] = np.asarray([
-                getattr(target, attribute) if target is not None else (None,) * width for target in critic
-            ], dtype=dtype)
+    version = _LABEL_VERSION
+    ragged["action_q_slots"] = [target.slots if target is not None else () for target in action_q]
+    data["full_search"] = np.asarray([decision.full_search for decision in decisions], dtype="?")
+    data["value_label"] = np.asarray([sample.value_label for sample in samples], dtype="?")
+    for name, (dtype, (width,)) in _CRITIC_ARRAYS.items():
+        attribute = name.removeprefix("critic_")
+        data[name] = np.asarray([
+            getattr(target, attribute) if target is not None else (None,) * width for target in critic
+        ], dtype=dtype)
     for name, rows in ragged.items():
         dtype, tail = (_ARRAYS | _Q_ARRAYS)[name]
         sizes = np.asarray([len(row) for row in rows], dtype="<i8")
@@ -246,6 +247,8 @@ def _validate_arrays(data, count: int) -> None:
     has_critic = "critic_tactical" in data
     if has_critic:
         arrays = arrays | _CRITIC_ARRAYS
+    if "full_search" in data:
+        arrays = arrays | _LABEL_ARRAYS
     for name, (dtype, tail) in arrays.items():
         array = data[name]
         variable = name in (*_RAGGED, "search_probabilities") or name in _Q_ARRAYS
@@ -333,9 +336,12 @@ def _decode(data, count: int) -> list[Sample]:
                 tuple(_row(data, "action_q_values", index, offset_name="action_q_slots").tolist()),
                 tuple(_row(data, "action_q_visits", index, offset_name="action_q_slots").tolist()),
             )
-        decision = Decision(encoded, action, log_prob, value, potential, outcome, target, q_target)
+        # Shards before version 4 carried only full-search rows with valid outcome labels.
+        full_search = bool(data["full_search"][index]) if "full_search" in data else True
+        value_label = bool(data["value_label"][index]) if "value_label" in data else True
+        decision = Decision(encoded, action, log_prob, value, potential, outcome, target, q_target, full_search)
         samples.append(Sample(decision, advantage, tuple(data["target"][index].tolist()), int(data["result"][index]),
-                              critic_aux=_critic_target(data, index)))
+                              critic_aux=_critic_target(data, index), value_label=value_label))
     return samples
 
 

@@ -33,6 +33,15 @@ class GumbelQuality:
 
 
 @dataclass(frozen=True, slots=True)
+class RootBudget:
+    """Gumbel simulations, initial candidates and adaptive simulation cap for one root."""
+
+    simulations: int
+    candidates: int
+    max_simulations: int
+
+
+@dataclass(frozen=True, slots=True)
 class SearchResult:
     """Root legal actions, aligned visit counts, and backed-up root-side mean outcome."""
 
@@ -384,8 +393,12 @@ class PUCTSearch:
     def evaluate(
         self, observations: Sequence[Observation], *, world_factories: Sequence[WorldFactory] | None = None,
         tactical_factories: Sequence[TacticalFactory] | None = None,
+        budgets: Sequence[RootBudget | None] | None = None,
     ) -> list[SearchResult]:
         """Return actual search statistics for each nonterminal root.
+
+        ``budgets`` optionally overrides the Gumbel simulation count, candidate
+        count and adaptive cap per root; ``None`` keeps the configured budget.
 
         A root's optional factory, normally its live game's bound ``redeal`` method,
         must produce an independent, freshly resampled world using the supplied RNG.
@@ -407,6 +420,14 @@ class PUCTSearch:
                 len(factories) != len(observations) or any(not callable(factory) for factory in factories)
             ):
                 raise ValueError(f"{name} must supply one callable per root")
+        if budgets is not None:
+            if len(budgets) != len(observations):
+                raise ValueError("budgets must supply one entry per root")
+            if self.root_selection != "gumbel" and any(budget is not None for budget in budgets):
+                raise ValueError("per-root budgets require Gumbel root selection")
+            if any(budget is not None and not 1 <= budget.candidates <= budget.simulations <= budget.max_simulations
+                   for budget in budgets):
+                raise ValueError("a root budget needs 1 <= candidates <= simulations <= max simulations")
         if not observations:
             return []
 
@@ -435,6 +456,7 @@ class PUCTSearch:
             searched = self._evaluate_active(
                 [observations[index] for index in active], [predictions[index] for index in active],
                 None if world_factories is None else [world_factories[index] for index in active],
+                None if budgets is None else [budgets[index] for index in active],
             )
             results.update(zip(active, searched, strict=True))
         ordered = [results[index] for index in range(len(observations))]
@@ -472,7 +494,7 @@ class PUCTSearch:
 
     def _evaluate_active(
         self, observations: Sequence[Observation], predictions: Sequence[_Prediction],
-        world_factories: Sequence[WorldFactory] | None,
+        world_factories: Sequence[WorldFactory] | None, budgets: Sequence[RootBudget | None] | None = None,
     ) -> list[SearchResult]:
         roots: list[_Node] = []
         halving: list[_RootHalving] = []
@@ -493,7 +515,7 @@ class PUCTSearch:
                 bases = [self._factory_world(view, factory, stack)
                          for view, factory in zip(observations, world_factories, strict=True)]
             if halving:
-                self._run_halving(halving, trees, bases, stack)
+                self._run_halving(halving, trees, bases, stack, budgets)
                 return [plan.result() for plan in halving]
             for simulation in range(self.simulations):
                 pending: list[_Leaf] = []
@@ -507,10 +529,15 @@ class PUCTSearch:
                 for root in roots]
 
     def _run_halving(
-        self, halving: list[_RootHalving], trees: list[_Tree], bases: list[Game], stack: ExitStack
+        self, halving: list[_RootHalving], trees: list[_Tree], bases: list[Game], stack: ExitStack,
+        budgets: Sequence[RootBudget | None] | None = None,
     ) -> None:
-        schedules = [plan.schedule(self.simulations, self.gumbel_candidates, self.max_simulations,
-                                   self.adaptive_margin) for plan in halving]
+        default = RootBudget(self.simulations, self.gumbel_candidates, self.max_simulations)
+        schedules = []
+        for index, plan in enumerate(halving):
+            budget = default if budgets is None or budgets[index] is None else budgets[index]
+            schedules.append(plan.schedule(budget.simulations, budget.candidates, budget.max_simulations,
+                                           self.adaptive_margin))
         # Keep at most one extra sampled layout per root. Every action in its
         # comparison block forks that same layout, without sharing game mutations.
         world_contexts = [stack.enter_context(ExitStack()) for _ in bases]

@@ -274,6 +274,7 @@ def candidate_command(args, candidate: dict) -> str:
                 value = getattr(args, name, None)
                 if value is not None:
                     training.extend((f"--{name.replace('_', '-')}", str(value)))
+        training.extend(shlex.split(getattr(args, "extra_train_flags", None) or ""))
     else:
         training.extend(("--search-targets-per-rank", str(max(1, round(1024 / ranks)))))
     command = shlex.join(["python", "-u", "-c", GATED_WORKER, candidate["gate"], str(candidate["nodes"]),
@@ -476,6 +477,8 @@ def main(argv=None):
     parser.add_argument("--lr", type=float, help="learner rate for handoffs, otherwise the launcher default")
     parser.add_argument("--lr-warmup-steps", type=int)
     parser.add_argument("--az-replay-iterations", type=int)
+    parser.add_argument("--extra-train-flags", default="",
+                        help="further launcher flags for handoff jobs, as one shell-quoted string")
     parser.add_argument("--use-actor-shards", action="store_true")
     parser.add_argument("--az-upgrade", action="store_true")
     parser.add_argument("--critic-aux", action="store_true")
@@ -510,6 +513,8 @@ def main(argv=None):
         if args.search_cpu_workers > 1:
             identity["search_cpu_workers"] = args.search_cpu_workers
         identity.update({name: getattr(args, name) for name in OPTIMIZER_FLAGS if getattr(args, name) is not None})
+        if args.extra_train_flags:
+            identity["extra_train_flags"] = args.extra_train_flags
         if args.az_root_selection == "gumbel":
             identity.update(az_root_selection=args.az_root_selection, az_gumbel_candidates=args.az_gumbel_candidates,
                             az_gumbel_c_scale=args.az_gumbel_c_scale)

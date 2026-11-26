@@ -99,3 +99,16 @@ def test_parallel_tactical_uses_reconstructed_public_rules_and_handles_worker_ex
             assert not search._lanes
             with pytest.raises(RuntimeError, match="pool is closed"):
                 search.evaluate(views)
+
+
+def test_spawn_lanes_apply_each_roots_own_budget():
+    from jieqi_rl.az_search import RootBudget
+
+    canonical = PUCTSearch(lambda *_args, **_kwargs: pytest.fail("parent evaluated observations"),
+                           simulations=6, root_selection="gumbel", gumbel_candidates=3, gumbel_scale=0, batch_size=64)
+    with ExitStack() as stack:
+        views = [stack.enter_context(Game(seed)).observe() for seed in range(4)]
+        fast = RootBudget(2, 2, 2)
+        with ParallelPUCTSearch(canonical, lambda rows, **_: predictions(rows), workers=2, seed=5) as search:
+            results = search.evaluate(views, budgets=[None, fast, fast, None])
+    assert [root.simulations for root in results] == [6, 2, 2, 6]

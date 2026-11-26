@@ -114,7 +114,8 @@ TRAIN_FLAGS = (
     "algorithm", "az_simulations", "az_opening_plies", "az_c_puct", "az_dirichlet_alpha", "az_dirichlet_fraction",
     "az_temperature", "az_outcome_weight", "az_root_selection", "az_gumbel_candidates", "az_gumbel_scale",
     "az_max_simulations", "az_reanalysis_candidates", "az_reanalysis_simulations", "search_cpu_workers",
-    "az_replay_iterations", "lr_warmup_steps",
+    "az_replay_iterations", "lr_warmup_steps", "az_full_search_fraction", "az_fast_simulations",
+    "az_fast_candidates", "az_resign_threshold", "az_resign_plies", "az_resign_check_fraction",
     "az_gumbel_c_scale", "inference_batch", "epochs", "lr", "seed", "search_start", "search_fraction",
     "search_targets_per_rank", "search_target_temperature", "search_target_weight",
     "search_candidates", "search_worlds", "search_depth", "recent_fraction", "older_fraction",
@@ -149,6 +150,9 @@ def training_command(args: argparse.Namespace, topology: Topology) -> list[str]:
         command.append("--az-upgrade")
     if args.critic_aux:
         command.append("--critic-aux")
+    for switch in ("az_self_play_values", "az_replay_persist"):
+        if getattr(args, switch):
+            command.append(f"--{switch.replace('_', '-')}")
     for name in TRAIN_FLAGS:
         value = getattr(args, name)
         if name == "search_targets_per_rank" and value is None:
@@ -270,6 +274,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--use-actor-shards", action="store_true")
     parser.add_argument("--az-upgrade", action="store_true")
     parser.add_argument("--critic-aux", action="store_true")
+    parser.add_argument("--az-self-play-values", action="store_true")
+    parser.add_argument("--az-replay-persist", action="store_true")
     parser.add_argument("--az-root-selection", choices=("puct", "gumbel"))
     parser.add_argument("--warm-start-ppo", action="store_true")
     parser.add_argument("--dry-run", action="store_true", help="inspect the staged checkpoint and print the command only")
@@ -279,14 +285,16 @@ def build_parser() -> argparse.ArgumentParser:
                               material_iterations=None, az_simulations=None, az_opening_plies=None,
                               az_gumbel_candidates=None, az_max_simulations=None, az_reanalysis_candidates=None,
                               az_reanalysis_simulations=None, search_cpu_workers=None,
-                              az_replay_iterations=None, lr_warmup_steps=None).items():
+                              az_replay_iterations=None, lr_warmup_steps=None, az_fast_simulations=None,
+                              az_fast_candidates=None, az_resign_plies=None).items():
         parser.add_argument(f"--{name.replace('_', '-')}", type=int, default=default)
     for name, default in dict(lr=5e-6, search_fraction=0.1, search_target_temperature=0.1, search_target_weight=0.05,
                               recent_fraction=None, older_fraction=None, target_kl=None, clip=None, entropy=None,
                               value_weight=None, outcome_weight=None, gae_lambda=None, grad_norm=None,
                               draw_reward=None, shaping=None, draw_margin=None, az_c_puct=None, az_dirichlet_alpha=None,
                               az_dirichlet_fraction=None, az_temperature=None, az_outcome_weight=None,
-                              az_gumbel_scale=None, az_gumbel_c_scale=None).items():
+                              az_gumbel_scale=None, az_gumbel_c_scale=None, az_full_search_fraction=None,
+                              az_resign_threshold=None, az_resign_check_fraction=None).items():
         parser.add_argument(f"--{name.replace('_', '-')}", type=float, default=default)
     return parser
 

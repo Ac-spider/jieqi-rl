@@ -411,3 +411,10 @@ def test_completed_learner_retires_queued_actor_without_replacement(tmp_path):
     report = scheduler.tick()
     assert report["held_gpus"] == 0 and not report["draining"]
     assert not report["launches"]
+
+
+def test_extra_train_flags_follow_the_actor_separator_and_join_the_profile(tmp_path):
+    extra = "--az-self-play-values --az-full-search-fraction 0.25 --recent-fraction 0.05"
+    command = pool.actor_command(options(tmp_path, extra_train_flags=extra), {"gpus": 1, "first_id": 10000})
+    assert command.endswith(" -- " + extra)
+    assert "extra_train_flags" in pool.ROLLOUT_PROFILE_FIELDS
