@@ -94,7 +94,7 @@ def build_batch(arrays: dict[str, np.ndarray], rows: np.ndarray, score_weight: f
     legal = np.where(present, arrays["legal"][np.where(present, legal_start[:, None] + slots[None, :], 0)],
                      ACTIONS).astype(np.int16)
     move = arrays["move"][rows]
-    hits = legal == move[:, None]
+    hits = (legal == move[:, None]) & present  # never match the ACTIONS padding
     if not hits.any(axis=1).all():
         raise ValueError("a stored move is not among its position's legal moves")
     return dict(
@@ -308,8 +308,9 @@ def train(args) -> None:
     deadline = time.monotonic() + args.hours * 3600
     sums: dict[str, float] = {}
     window_start, window_steps = time.monotonic(), 0
+    stopping = False
     for batch in loader:
-        if step >= args.steps or time.monotonic() > deadline:
+        if step >= args.steps or stopping:
             break
         rate = learning_rate(step, args)
         for group in optimizer.param_groups:
@@ -332,6 +333,11 @@ def train(args) -> None:
             if distributed:
                 dist.all_reduce(values)
                 values /= world_size
+            # Every rank stops at the same step: the deadline is decided collectively here.
+            flag = torch.tensor([float(time.monotonic() > deadline)], device=device)
+            if distributed:
+                dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+            stopping = bool(flag.item())
             elapsed = time.monotonic() - window_start
             record(dict(event="train", step=step, positions=seen, lr=rate,
                         positions_per_second=round(window_steps * args.batch / elapsed),

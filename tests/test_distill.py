@@ -102,9 +102,10 @@ def test_training_runs_and_resumes(tmp_path):
     assert len(events) == 3
 
 
-def test_targets_reject_a_move_outside_the_legal_list(tmp_path):
+@pytest.mark.parametrize("bad", [ACTIONS - 1, ACTIONS])  # ACTIONS is also the legal-move padding
+def test_targets_reject_a_move_outside_the_legal_list(tmp_path, bad):
     arrays = _shard(tmp_path / "worker-000" / "shard-000000.npz", (4,))
     arrays["move"] = arrays["move"].copy()
-    arrays["move"][0] = ACTIONS - 1
+    arrays["move"][0] = bad
     with pytest.raises(ValueError, match="legal moves"):
         distill.build_batch(arrays, np.array([0]), 0.7)
