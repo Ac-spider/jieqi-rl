@@ -119,45 +119,98 @@ class JqeStream(distill.ShardStream):
             yield batch
 
 
+def newest_shards(roots: list[Path], window: int) -> list[Path]:
+    """The newest shards of every worker by shard number, ``window`` in total, without a stat per file.
+
+    Workers number their shards consecutively and write at similar rates, so the newest numbers of each
+    worker approximate the newest shards overall.
+    """
+    by_worker = []
+    for directory in _worker_directories(roots):
+        names = sorted(entry.name for entry in os.scandir(directory)
+                       if entry.name.startswith("shard-") and entry.name.endswith(".npz"))
+        if names:
+            by_worker.append((Path(directory), names))
+    if not by_worker:
+        return []
+    share = max(1, window // len(by_worker))
+    return [directory / name for directory, names in by_worker for name in names[-share:]]
+
+
+def _worker_directories(roots: list[Path]) -> list[str]:
+    found = []
+    for root in roots:
+        try:
+            found += [entry.path for entry in os.scandir(root) if entry.name.startswith("worker-")]
+        except FileNotFoundError:
+            continue
+    return found
+
+
+def shard_count(roots: list[Path]) -> int:
+    return sum(1 for directory in _worker_directories(roots) for entry in os.scandir(directory)
+               if entry.name.startswith("shard-") and entry.name.endswith(".npz"))
+
+
 class SelfplayStream(IterableDataset):
-    """Uniform samples from the newest self-play shards, re-listed for every group."""
+    """Uniform samples from the newest self-play shards; the listing refreshes at most once a minute."""
 
     def __init__(self, roots: list[Path], batch_size: int, *, window_shards: int, shards_per_group: int,
-                 result_weight: float, seed: int, rank: int, world_size: int) -> None:
+                 result_weight: float, seed: int, rank: int, world_size: int, refresh_seconds: float = 60) -> None:
         super().__init__()
         self.roots, self.batch_size, self.window_shards = roots, batch_size, window_shards
         self.shards_per_group, self.result_weight = shards_per_group, result_weight
         self.seed, self.rank, self.world_size = seed, rank, world_size
+        self.refresh_seconds = refresh_seconds
 
     def __iter__(self):
         info = get_worker_info()
         workers, worker = (1, 0) if info is None else (info.num_workers, info.id)
         rng = np.random.default_rng([self.seed, self.rank * workers + worker, 17])
+        files, listed = [], -math.inf
         while True:
-            files = sorted((path for root in self.roots for path in root.glob("worker-*/shard-*.npz")),
-                           key=lambda path: path.stat().st_mtime)[-self.window_shards:]
+            if not files or time.monotonic() - listed > self.refresh_seconds:
+                files, listed = newest_shards(self.roots, self.window_shards), time.monotonic()
             if not files:
                 time.sleep(20)
                 continue
             chosen = rng.choice(len(files), size=min(self.shards_per_group, len(files)), replace=False)
             try:
                 arrays = concat_selfplay([load_selfplay(files[index]) for index in chosen])
-            except (OSError, ValueError, KeyError):  # a shard replaced while listing; pick again
+            except (OSError, ValueError, KeyError):  # a shard replaced while listing; list again
+                listed = -math.inf
                 continue
             order = rng.permutation(len(arrays["result"]))
             for first in range(0, len(order) - self.batch_size + 1, self.batch_size):
                 yield selfplay_batch(arrays, order[first:first + self.batch_size], self.result_weight)
 
 
-def count_positions(roots: list[Path], cache: dict[Path, int]) -> int:
-    for path in (path for root in roots for path in root.glob("worker-*/shard-*.npz")):
-        if path not in cache:
-            try:
-                with np.load(path, allow_pickle=False) as data:
-                    cache[path] = len(data["result"])
-            except (OSError, ValueError, KeyError):
-                continue
-    return sum(cache.values())
+class GeneratedPositions:
+    """Shard count times the mean positions per shard, re-sampled from recent shards now and then."""
+
+    def __init__(self, roots: list[Path], refresh_seconds: float = 60) -> None:
+        self.roots, self.refresh_seconds = roots, refresh_seconds
+        self.value, self.updated, self.mean_rows, self.refreshes = 0, -math.inf, None, 0
+
+    def __call__(self) -> int:
+        if time.monotonic() - self.updated < self.refresh_seconds:
+            return self.value
+        self.updated = time.monotonic()
+        shards = shard_count(self.roots)
+        if shards and (self.mean_rows is None or self.refreshes % 10 == 0):
+            recent = newest_shards(self.roots, 64)
+            rows = []
+            for path in recent[:: max(1, len(recent) // 16)]:
+                try:
+                    with np.load(path, allow_pickle=False) as data:
+                        rows.append(len(data["result"]))
+                except (OSError, ValueError, KeyError):
+                    continue
+            if rows:
+                self.mean_rows = sum(rows) / len(rows)
+        self.refreshes += 1
+        self.value = int(shards * (self.mean_rows or 0))
+        return self.value
 
 
 def losses(heads, batch, device, smoothing: float):
@@ -269,7 +322,7 @@ def train(args) -> None:
         dist.barrier()
     record(dict(event="start", step=step, world_size=world_size, selfplay_rows=selfplay_rows, jqe_rows=jqe_rows,
                 config=asdict(config)))
-    cache: dict[Path, int] = {}
+    positions_generated = GeneratedPositions(selfplay_roots)
     deadline = time.monotonic() + args.hours * 3600
     streams = zip(*loaders) if len(loaders) > 1 else ((batch,) for batch in loaders[0])
     sums, window_start, window_steps, waited = {}, time.monotonic(), 0, 0.0
@@ -280,7 +333,7 @@ def train(args) -> None:
             flags = torch.zeros(2, device=device)
             if rank == 0:
                 if selfplay_rows and step % args.log_every == 0:
-                    generated = count_positions(selfplay_roots, cache)
+                    generated = positions_generated()
                 flags[0] = float(selfplay_rows > 0 and (generated < args.min_positions or
                                                         consumed > args.reuse * generated))
                 flags[1] = float(time.monotonic() > deadline)
@@ -291,7 +344,7 @@ def train(args) -> None:
             time.sleep(15)
             waited += 15
             if rank == 0:
-                generated = count_positions(selfplay_roots, cache)
+                generated = positions_generated()
         if flags[1]:
             break
         parts = next(streams)
