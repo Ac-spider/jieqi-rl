@@ -1230,7 +1230,9 @@ def train(args):
                     league = [total + result for total, result in zip(league, results)]
             optimization_started = time.monotonic()
             window = len(replay) + 1
-            replayed = [row for cohort in replay for row in cohort]
+            # Replayed rows teach the policy only. A game's positions share one outcome label, so
+            # reusing them lets the value head memorize finished games (seen live: fresh NLL 0.89 -> 1.56).
+            replayed = [replace(row, value_label=False) for cohort in replay for row in cohort]
             metrics = optimize(network, optimizer, samples + replayed, args, runtime, warmup=warmup)
             replay.append(samples)
             replay_samples = runtime.sum(torch.tensor(len(replayed), device=runtime.device))

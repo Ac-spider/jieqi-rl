@@ -54,12 +54,17 @@ def test_resumed_rate_change_ramps_from_the_committed_rate(tmp_path, monkeypatch
 
 
 def test_alphazero_updates_on_a_sliding_window_of_rank_local_rounds(tmp_path, monkeypatch):
-    monkeypatch.setattr(training, "collect",
-                        lambda *a, **kw: ([f"round-{a[6]}-a", f"round-{a[6]}-b"], {}, _stats()))
+    from jieqi_rl.ppo import Sample
+
+    def rows(iteration):
+        # The decision action tags the round that produced each row.
+        return [Sample(training.Decision(None, iteration, 0.0, 0.0), 0.0, (1.0, 0.0, 0.0), 1) for _ in range(2)]
+
+    monkeypatch.setattr(training, "collect", lambda *a, **kw: (rows(a[6]), {}, _stats()))
     seen = []
 
     def optimize(model, optimizer, samples, args, runtime, *, warmup=None):
-        seen.append(list(samples))
+        seen.append([f"round-{row.decision.action}-x" for row in samples])
         return {}
 
     monkeypatch.setattr(training, "optimize", optimize)
@@ -118,3 +123,23 @@ def test_optimizer_applies_the_warmup_rate_before_every_step():
     # SGD moved the logits with rates 0.1, 0.2 and 0.3 toward the searched move.
     assert model.logits[0].item() > 0 > model.logits[1].item()
     assert math.isclose(warmup.taken, 3)
+
+
+def test_replayed_rounds_train_the_policy_but_not_the_value_head(tmp_path, monkeypatch):
+    from jieqi_rl.ppo import Sample
+
+    def rows(iteration):
+        return [Sample(training.Decision(None, 0, 0.0, 0.0), 0.0, (1.0, 0.0, 0.0), 1, value_label=True)
+                for _ in range(2)]
+
+    monkeypatch.setattr(training, "collect", lambda *a, **kw: (rows(a[6]), {}, _stats()))
+    seen = []
+
+    def optimize(model, optimizer, samples, args, runtime, *, warmup=None):
+        seen.append([row.value_label for row in samples])
+        return {}
+
+    monkeypatch.setattr(training, "optimize", optimize)
+    training.main(["--out", str(tmp_path), "--smoke-model", "--algorithm", "alphazero",
+                   "--iterations", "3", "--az-replay-iterations", "2"])
+    assert seen == [[True, True], [True, True, False, False], [True, True, False, False]]
