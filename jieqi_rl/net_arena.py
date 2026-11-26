@@ -21,6 +21,22 @@ from .game import Game
 from .jqe_arena import NetworkPlayer, load_model, summarize
 
 
+class HybridNet(torch.nn.Module):
+    """One checkpoint's policy with another checkpoint's value heads, to tell which head changed strength."""
+
+    def __init__(self, policy: torch.nn.Module, value: torch.nn.Module) -> None:
+        super().__init__()
+        self.policy_net, self.value_net = policy, value
+
+    def forward(self, batch, *, include_outcome: bool = False, packed_policy: bool = False, value_only: bool = False):
+        value = self.value_net(batch, include_outcome=include_outcome, value_only=True)
+        if value_only:
+            return value
+        logits = self.policy_net(batch, packed_policy=packed_policy)[0]
+        shaped = self.value_net(batch, value_only=True)
+        return (logits, shaped, value) if include_outcome else (logits, shaped)
+
+
 @dataclass
 class Match:
     deal: int
@@ -33,8 +49,11 @@ class Match:
 
 def run(args) -> dict:
     device = torch.device(args.device)
-    players = [NetworkPlayer(load_model(path, device), device, args.mode, args.simulations, args.candidates,
-                             args.seed + index, args.c_scale) for index, path in enumerate((args.a, args.b))]
+    models = [load_model(args.a, device), load_model(args.b, device)]
+    if args.a_value:
+        models[0] = HybridNet(models[0], load_model(args.a_value, device)).eval()
+    players = [NetworkPlayer(model, device, args.mode, args.simulations, args.candidates, args.seed + index,
+                             args.c_scale) for index, model in enumerate(models)]
     rng = random.Random(args.seed)
     matches = [Match(deal, color, Game(deal)) for deal in (rng.getrandbits(63) for _ in range(args.pairs))
                for color in (0, 1)]
@@ -66,7 +85,7 @@ def run(args) -> dict:
             match.game.close()
     args.checkpoint, args.nodes = args.a, None
     report = summarize(matches, args, time.monotonic() - started)
-    report.update(a=args.a, b=args.b)
+    report.update(a=args.a, b=args.b, a_value=args.a_value)
     for key in ("jqe_nodes", "checkpoint"):
         report.pop(key, None)
     return report
@@ -76,6 +95,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--a", required=True, help="checkpoint whose score is reported")
     parser.add_argument("--b", required=True, help="reference checkpoint")
+    parser.add_argument("--a-value", help="take player A's value heads from this checkpoint instead")
     parser.add_argument("--mode", choices=("direct", "sample", "fast"), default="fast")
     parser.add_argument("--simulations", type=int, default=64)
     parser.add_argument("--candidates", type=int, default=8)
