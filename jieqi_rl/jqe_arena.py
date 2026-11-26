@@ -54,12 +54,11 @@ class NetworkPlayer:
         self.search = None
         self.fast = None
         if mode == "fast":
-            from concurrent.futures import ThreadPoolExecutor as Pool
             from .fast_search import SearchConfig, _library_path, _load_library
             from .selfplay import encoded_search_predictions
             _load_library(_library_path())  # load once here, not concurrently from the search threads
             self.fast = (SearchConfig(simulations=simulations, candidates=candidates, gumbel_scale=0.0, c_scale=c_scale),
-                         lambda batch: encoded_search_predictions(self.model, batch, self.device), Pool(16))
+                         lambda batch: encoded_search_predictions(self.model, batch, self.device), None)
         if mode == "gumbel":
             from .az_search import PUCTSearch
             self.search = PUCTSearch(self.predict, root_selection="gumbel", simulations=simulations,
@@ -79,12 +78,23 @@ class NetworkPlayer:
 
     def moves(self, matches: list[Match]) -> list[int]:
         if self.fast is not None:
-            # One native search per game on its own thread; each mirrors the live game from its deal and moves.
-            from .fast_search import FastSearch
-            config, evaluator, pool = self.fast
-            seeds = [self.rng.getrandbits(63) for _ in matches]
-            return list(pool.map(lambda pair: FastSearch(evaluator, config, seed=pair[1]).action(pair[0].game),
-                                 zip(matches, seeds)))
+            # Every pending root shares one native engine, so each search wave is one batched network call.
+            # Each root mirrors its live game from the deal and moves, and resamples what its mover cannot see.
+            from .fast_search import FastEngine, FastGame
+            config, evaluator, _ = self.fast
+            games = [FastGame.from_game(match.game) for match in matches]
+            try:
+                with FastEngine(config, capacity=len(games), seed=self.rng.getrandbits(63), selfplay=False) as engine:
+                    ids = [engine.add_search(game) for game in games]
+                    while batch := engine.request():
+                        engine.respond(*evaluator(batch))
+                    chosen = {}
+                    while (report := engine.harvest_search()) is not None:
+                        chosen[report.game_id] = report.result.selected_action
+            finally:
+                for game in games:
+                    game.close()
+            return [chosen[identifier] for identifier in ids]
         observations = [match.game.observe() for match in matches]
         if self.search is not None:
             roots = self.search.evaluate(observations, world_factories=[match.game.redeal for match in matches])
