@@ -1,25 +1,45 @@
-"""Generate complete games with batched native search and a PyTorch checkpoint."""
+"""Stream complete native self-play games through one batched inference server.
+
+Each position records the checkpoint step of its root evaluation. Later leaf
+evaluations in the same search can use a newer checkpoint.
+"""
 
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import deque
+from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 import json
+import math
+import operator
 import os
 from pathlib import Path
-from threading import Event
+from threading import Condition, Event, Thread
 import time
 
 import numpy as np
 import torch
 
-from .fast_search import EncodedBatch, FastEngine, FinishedGame, PlayedPosition, SearchConfig
+from .fast_search import EncodedBatch, FastEngine, FinishedGame, PlayedPosition, SearchConfig, _MAX_LEGAL
+from .game import EVENT_BYTES
 from .jqe_data import _offsets
-from .model import HISTORY_LENGTH, ModelConfig, ModelInput, PolicyValueNet, expected_outcome, load_policy_state
+from .model import (
+    ACTIONS, GLOBAL_FEATURES, HISTORY_LENGTH, SQUARES, ModelConfig, ModelInput, PolicyValueNet,
+    expected_outcome, load_policy_state,
+)
 
 FORMAT = "selfplay-1"
 _HISTORY_COLUMNS = np.arange(HISTORY_LENGTH)
+_UNKNOWN_STEP = -1
+
+
+def _predict(model: PolicyValueNet, batch: ModelInput) -> torch.Tensor:
+    device_type = batch.board.device.type
+    with torch.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=device_type == "cuda"):
+        moves, _, wdl = model(batch, include_outcome=True, packed_policy=True)
+    return torch.cat((moves.float(), expected_outcome(wdl)[:, None]), dim=1)
 
 
 @torch.inference_mode()
@@ -40,34 +60,125 @@ def encoded_search_predictions(
         tensor(request.board, torch.long), tensor(request.global_features), tensor(history, torch.long),
         tensor(valid), tensor(request.black_to_move, torch.bool), tensor(request.legal_actions, torch.long),
     )
-    with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-        moves, _, wdl = model(batch, include_outcome=True, packed_policy=True)
-    value = expected_outcome(wdl)
-    packed = torch.cat((moves.float(), value[:, None]), dim=1).cpu().numpy()
+    packed = _predict(model, batch).cpu().numpy()
     return packed[:, :-1], packed[:, -1]
+
+
+def _bucket(size: int, limit: int) -> int:
+    return min(limit, max(32, 1 << (size - 1).bit_length()))
+
+
+class _BatchEvaluator:
+    """Stage compact inputs and return independent, strided packed output slices."""
+
+    def __init__(self, device: torch.device | str, max_batch_rows: int, compile_model: bool = False):
+        self.device = torch.device(device)
+        self.max_batch_rows = max_batch_rows
+        self.compile_model = compile_model
+        self.predict = torch.compile(_predict, dynamic=True) if compile_model else _predict
+        self.cuda = self.device.type == "cuda"
+        self.history_columns = torch.arange(HISTORY_LENGTH, device=self.device)
+
+        def host(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+            return torch.empty(shape, dtype=dtype, pin_memory=self.cuda)
+
+        self.fields = (
+            ("board", host((max_batch_rows, SQUARES), torch.uint8)),
+            ("global_features", host((max_batch_rows, GLOBAL_FEATURES), torch.float32)),
+            ("history", host((max_batch_rows, HISTORY_LENGTH, EVENT_BYTES), torch.uint8)),
+            ("history_counts", host((max_batch_rows,), torch.int16)),
+            ("black_to_move", host((max_batch_rows,), torch.bool)),
+        )
+        self.legal = host((max_batch_rows * _MAX_LEGAL,), torch.int16)
+        self.output = host((max_batch_rows * (_MAX_LEGAL + 1),), torch.float32) if self.cuda else None
+
+    @torch.inference_mode()
+    def evaluate(
+        self, model: PolicyValueNet, requests: Sequence[EncodedBatch],
+    ) -> list[tuple[np.ndarray, np.ndarray]]:
+        row_count = sum(map(len, requests))
+        width = max(request.legal_actions.shape[1] for request in requests)
+        rows = _bucket(row_count, self.max_batch_rows) if self.compile_model else row_count
+        width = _bucket(width, _MAX_LEGAL) if self.compile_model else width
+        fields = [(name, buffer[:rows]) for name, buffer in self.fields]
+        host_views = [(name, buffer.numpy()) for name, buffer in fields]
+        legal = self.legal[:rows * width].view(rows, width)
+        legal_view = legal.numpy()
+        slices = []
+        first = 0
+        for request in requests:
+            last = first + len(request)
+            request_width = request.legal_actions.shape[1]
+            for name, view in host_views:
+                view[first:last] = getattr(request, name)
+            legal_view[first:last, :request_width] = request.legal_actions
+            legal_view[first:last, request_width:] = ACTIONS
+            slices.append((first, last, request_width))
+            first = last
+        if row_count < rows:
+            for _, view in host_views:
+                view[row_count:] = 0
+            legal_view[row_count:] = ACTIONS
+
+        inputs = [buffer for _, buffer in fields] + [legal]
+        board, features, history, counts, black, actions = (
+            buffer.to(device=self.device, non_blocking=self.cuda) for buffer in inputs
+        )
+        relative = self.history_columns - (HISTORY_LENGTH - counts[:, None])
+        valid = relative >= 0
+        indexes = relative.clamp_min_(0).unsqueeze(-1).expand(-1, -1, EVENT_BYTES)
+        history = history.gather(1, indexes).masked_fill_(~valid.unsqueeze(-1), 0)
+        batch = ModelInput(board.int(), features, history.int(), valid, black, actions.long())
+        packed = self.predict(model, batch)
+        if self.output is not None:
+            output = self.output[:rows * (width + 1)].view(rows, width + 1)
+            output.copy_(packed, non_blocking=True)
+            torch.cuda.current_stream(self.device).synchronize()
+            # Lanes may still be consuming the previous reply when staging is reused.
+            output_array = output[:row_count].numpy().copy()
+        else:
+            output_array = packed.numpy()
+        return [(output_array[lo:hi, :w], output_array[lo:hi, -1]) for lo, hi, w in slices]
 
 
 @dataclass(frozen=True, slots=True)
 class _Checkpoint:
-    mtime_ns: int
+    identity: tuple[int, int, int]
     step: int | None
     model: PolicyValueNet
 
+    @property
+    def mtime_ns(self) -> int:
+        return self.identity[0]
+
+
+def _identity(stat: os.stat_result) -> tuple[int, int, int]:
+    return stat.st_mtime_ns, stat.st_size, stat.st_ino
+
 
 def _load_checkpoint(path: Path, device: torch.device, previous: _Checkpoint | None) -> _Checkpoint:
-    mtime = path.stat().st_mtime_ns
-    if previous is not None and mtime == previous.mtime_ns:
+    if previous is not None and _identity(path.stat()) == previous.identity:
         return previous
-    while True:
-        state = torch.load(path, map_location="cpu", weights_only=True)
-        observed = path.stat().st_mtime_ns
-        if observed == mtime:
-            break
-        mtime = observed
+    # The learner atomically replaces last.pt. Tie the fingerprint to the opened
+    # snapshot so a replacement during deserialization is picked up on the next poll.
+    with path.open("rb") as handle:
+        identity = _identity(os.fstat(handle.fileno()))
+        if previous is not None and identity == previous.identity:
+            return previous
+        state = torch.load(handle, map_location="cpu", weights_only=True)
+    step = state.get("step", state.get("iteration"))
+    if step is not None:
+        step = operator.index(step)
+        if not 0 <= step <= np.iinfo(np.int32).max:
+            raise ValueError("Checkpoint step must fit in a nonnegative int32")
     model = PolicyValueNet(ModelConfig(**state["model_config"]))
     load_policy_state(model, state["model"])
-    step = state.get("step", state.get("iteration"))
-    return _Checkpoint(mtime, None if step is None else int(step), model.to(device).eval())
+    stream = torch.cuda.Stream(device=device) if device.type == "cuda" else None
+    with torch.cuda.stream(stream) if stream is not None else nullcontext():
+        model.to(device, non_blocking=stream is not None).eval()
+    if stream is not None:
+        stream.synchronize()
+    return _Checkpoint(identity, step, model)
 
 
 @dataclass(slots=True)
@@ -76,42 +187,200 @@ class _GameRecord:
     positions: list[PlayedPosition]
 
 
-def _collect_games(
-    assignments: list[tuple[int, int]],
+class _WorkerState:
+    """Coordinate shutdown and bound the completed games waiting on disk I/O."""
+
+    def __init__(self, game_queue_size: int):
+        self.condition = Condition()
+        self.stop = Event()
+        self.error: BaseException | None = None
+        self.games: deque[_GameRecord] = deque()
+        self.game_queue_size = game_queue_size
+
+    def close(self, error: BaseException | None = None) -> None:
+        with self.condition:
+            if self.error is None:
+                self.error = error
+            self.stop.set()
+            self.condition.notify_all()
+
+    def run(self, target, *args) -> None:
+        try:
+            target(*args)
+        except BaseException as error:
+            self.close(error)
+
+    def publish(self, records: list[_GameRecord]) -> None:
+        with self.condition:
+            for record in records:
+                self.condition.wait_for(lambda: self.stop.is_set() or len(self.games) < self.game_queue_size)
+                if self.stop.is_set():
+                    return
+                self.games.append(record)
+                self.condition.notify_all()
+
+    def take(self, count: int) -> list[_GameRecord]:
+        with self.condition:
+            self.condition.wait_for(lambda: self.stop.is_set() or len(self.games) >= count)
+            if self.stop.is_set():
+                return []
+            games = [self.games.popleft() for _ in range(count)]
+            self.condition.notify_all()
+            return games
+
+
+@dataclass(slots=True, eq=False)
+class _InferenceRequest:
+    batch: EncodedBatch
+    arrived: float
+    reply: tuple[np.ndarray, np.ndarray, int] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _ServerStats:
+    at: float
+    batches: int
+    rows: int
+    inference_seconds: float
+    wait_seconds: float
+
+
+class _InferenceServer:
+    def __init__(self, state: _WorkerState, checkpoint: _Checkpoint, device: torch.device, args: argparse.Namespace):
+        self.state = state
+        self.device = device
+        self.args = args
+        self.pending: deque[_InferenceRequest] = deque()
+        self.waiting: set[_InferenceRequest] = set()
+        self.checkpoint = checkpoint
+        self.checkpoint_mtimes = {checkpoint.step: checkpoint.mtime_ns}
+        self.batches = self.rows = 0
+        self.inference_seconds = self.wait_seconds = 0.0
+
+    def offer_checkpoint(self, checkpoint: _Checkpoint) -> None:
+        with self.state.condition:
+            old = self.checkpoint_mtimes.get(checkpoint.step, checkpoint.mtime_ns)
+            self.checkpoint_mtimes[checkpoint.step] = checkpoint.mtime_ns if old == checkpoint.mtime_ns else None
+            self.checkpoint = checkpoint
+
+    def checkpoint_mtime(self, step: int | None) -> int | None:
+        with self.state.condition:
+            return self.checkpoint_mtimes.get(step)
+
+    def stats(self) -> _ServerStats:
+        with self.state.condition:
+            now = time.monotonic()
+            wait = self.wait_seconds + sum(now - work.arrived for work in self.waiting)
+            return _ServerStats(now, self.batches, self.rows, self.inference_seconds, wait)
+
+    def evaluate(self, request: EncodedBatch) -> tuple[np.ndarray, np.ndarray, int] | None:
+        with self.state.condition:
+            if self.state.stop.is_set():
+                return None
+            work = _InferenceRequest(request, time.monotonic())
+            self.pending.append(work)
+            self.waiting.add(work)
+            self.state.condition.notify_all()
+            self.state.condition.wait_for(lambda: self.state.stop.is_set() or work.reply is not None)
+            self.waiting.remove(work)
+            self.wait_seconds += time.monotonic() - work.arrived
+            return None if self.state.stop.is_set() else work.reply
+
+    def _next_batch(self) -> tuple[list[_InferenceRequest], int, _Checkpoint]:
+        with self.state.condition:
+            self.state.condition.wait_for(lambda: self.state.stop.is_set() or self.pending)
+            batch = []
+            rows = 0
+            if not self.state.stop.is_set():
+                deadline = self.pending[0].arrived + self.args.batch_wait_ms / 1000
+                while not self.state.stop.is_set():
+                    if self.pending:
+                        count = len(self.pending[0].batch)
+                        if rows + count > self.args.max_batch_rows:
+                            break
+                        batch.append(self.pending.popleft())
+                        rows += count
+                        if rows == self.args.max_batch_rows or len(batch) == self.args.threads:
+                            break
+                    else:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self.state.condition.wait(remaining)
+            return batch, rows, self.checkpoint
+
+    def serve(self) -> None:
+        evaluator = _BatchEvaluator(self.device, self.args.max_batch_rows, self.args.compile)
+        while not self.state.stop.is_set():
+            batch, rows, checkpoint = self._next_batch()
+            if self.state.stop.is_set():
+                return
+            started = time.monotonic()
+            replies = evaluator.evaluate(checkpoint.model, [work.batch for work in batch])
+            duration = time.monotonic() - started
+            step = _UNKNOWN_STEP if checkpoint.step is None else checkpoint.step
+            with self.state.condition:
+                self.batches += 1
+                self.rows += rows
+                self.inference_seconds += duration
+                for work, (logits, values) in zip(batch, replies, strict=True):
+                    work.reply = logits, values, step
+                self.state.condition.notify_all()
+
+
+def _reload_checkpoints(
+    path: Path, device: torch.device, server: _InferenceServer, seconds: float,
+) -> None:
+    checkpoint = server.checkpoint
+    while not server.state.stop.wait(seconds):
+        try:
+            loaded = _load_checkpoint(path, device, checkpoint)
+        except FileNotFoundError:
+            # Keep serving the last good model if a publisher is between files.
+            continue
+        if loaded is not checkpoint:
+            server.offer_checkpoint(loaded)
+            checkpoint = loaded
+
+
+def _play_lane(
+    seeds: np.random.SeedSequence,
     capacity: int,
-    engine_seed: int,
     config: SearchConfig,
-    checkpoint: _Checkpoint,
-    device: torch.device,
-    stop: Event,
-) -> list[tuple[int, _GameRecord]]:
-    finished_games: list[tuple[int, _GameRecord]] = []
-    waiting = iter(assignments)
-    with FastEngine(config, capacity=capacity, seed=engine_seed) as engine:
-        pending: dict[int, tuple[int, list[PlayedPosition]]] = {}
-
-        def add_next_game() -> None:
-            assignment = next(waiting, None)
-            if assignment is not None:
-                slot, seed = assignment
-                pending[engine.add_game(seed)] = (slot, [])
-
+    server: _InferenceServer,
+) -> None:
+    deals, search = seeds.spawn(2)
+    deal_rng = np.random.default_rng(deals)
+    engine_seed = int(search.generate_state(1, dtype=np.uint64)[0])
+    # The native wave can be sliced further if the server cap is below --batch-size.
+    request_capacity = server.args.max_batch_rows if server.args.max_batch_rows < config.batch_size else None
+    state = server.state
+    with FastEngine(config, capacity=capacity, seed=engine_seed, request_capacity=request_capacity,
+                    streaming=True) as engine:
+        pending: dict[int, list[PlayedPosition]] = {}
         for _ in range(capacity):
-            add_next_game()
-        while pending and not stop.is_set():
+            if state.stop.is_set():
+                return
+            pending[engine.add_game(deal_rng.bit_generator.random_raw())] = []
+        while not state.stop.is_set():
             request = engine.request()
-            if len(request):
-                engine.respond(*encoded_search_predictions(checkpoint.model, request, device))
             positions, games = engine.harvest()
             for position in positions:
-                pending[position.game_id][1].append(position)
-            for game in games:
-                slot, rows = pending.pop(game.game_id)
-                finished_games.append((slot, _GameRecord(game, rows)))
-                add_next_game()
+                pending[position.game_id].append(position)
+            if games:
+                records = []
+                for game in games:
+                    records.append(_GameRecord(game, pending.pop(game.game_id)))
+                    pending[engine.add_game(deal_rng.bit_generator.random_raw())] = []
+                state.publish(records)
+            if len(request):
+                reply = server.evaluate(request)
+                if reply is None:
+                    return
+                logits, values, step = reply
+                engine.respond(logits, values, checkpoint_step=step)
             if not len(request) and not positions and not games:
                 raise RuntimeError("The native self-play engine stopped making progress")
-    return finished_games
 
 
 def _write_shard(path: Path, games: list[_GameRecord], meta: dict) -> int:
@@ -141,68 +410,96 @@ def _write_shard(path: Path, games: list[_GameRecord], meta: dict) -> int:
         full=np.array([position.full for _, position in rows], dtype=np.bool_),
         root_value=np.array([position.root_value for _, position in rows], dtype=np.float16),
         selected=np.array([position.selected_action for _, position in rows], dtype=np.int16),
+        checkpoint_step=np.array([position.checkpoint_step for _, position in rows], dtype=np.int32),
         meta=np.array(json.dumps(dict(meta, format=FORMAT, history_length=HISTORY_LENGTH), sort_keys=True)),
     )
     temporary = path.with_name(path.name + ".partial")
-    with temporary.open("wb") as handle:
-        np.savez_compressed(handle, **arrays)
-    os.replace(temporary, path)
+    try:
+        with temporary.open("wb") as handle:
+            np.savez_compressed(handle, **arrays)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
     return len(rows)
+
+
+def _write_shards(directory: Path, shard: int, args: argparse.Namespace, config: SearchConfig,
+                  server: _InferenceServer, previous: _ServerStats) -> None:
+    stop_at = None if args.shards is None else shard + args.shards
+    settings = dict(asdict(config), worker=args.worker, seed=args.seed, threads=args.threads,
+                    games_per_engine=args.games_per_engine, games_per_shard=args.games_per_shard,
+                    device=str(server.device))
+    while stop_at is None or shard < stop_at:
+        games = server.state.take(args.games_per_shard)
+        if not games:
+            return
+        steps = {position.checkpoint_step for game in games for position in game.positions}
+        min_step, max_step = min(steps), max(steps)
+        step = min_step if min_step == max_step and min_step != _UNKNOWN_STEP else None
+        checkpoint = dict(checkpoint_step=step, checkpoint_step_min=min_step, checkpoint_step_max=max_step)
+        mtime = server.checkpoint_mtime(step) if len(steps) == 1 else None
+        positions = _write_shard(directory / f"shard-{shard:06d}.npz", games,
+                                 dict(settings, **checkpoint, checkpoint_mtime_ns=mtime, shard=shard))
+        simulations = sum(position.simulations for game in games for position in game.positions)
+        current = server.stats()
+        seconds = current.at - previous.at
+        batches = current.batches - previous.batches
+        outcomes = [record.game.outcome for record in games]
+        print(json.dumps(dict(
+            event="shard", worker=args.worker, shard=shard, **checkpoint,
+            games=len(games), positions=positions, simulations=simulations, seconds=round(seconds, 3),
+            positions_per_second=round(positions / seconds, 3),
+            simulations_per_second=round(simulations / seconds, 3),
+            mean_batch_rows=round((current.rows - previous.rows) / batches, 2) if batches else 0.0,
+            batches_per_second=round(batches / seconds, 2),
+            mean_inference_ms=round(1000 * (current.inference_seconds - previous.inference_seconds) / batches, 2)
+            if batches else 0.0,
+            lane_wait_fraction=round((current.wait_seconds - previous.wait_seconds) / (args.threads * seconds), 4),
+            red=outcomes.count(1), black=outcomes.count(-1), draws=outcomes.count(0),
+            capped=sum(record.game.capped for record in games),
+        )), flush=True)
+        previous = current
+        shard += 1
 
 
 def _run_worker(args: argparse.Namespace, config: SearchConfig) -> None:
     device = torch.device(args.device)
     if device.type == "cpu":
-        # One engine per worker thread already provides CPU parallelism.
-        torch.set_num_threads(1)
+        # The server now owns all model forwards. Use the lane count for intra-op parallelism.
+        torch.set_num_threads(args.threads)
     path = args.run / "last.pt"
     directory = args.out / f"worker-{args.worker:03d}"
     directory.mkdir(parents=True, exist_ok=True)
     completed = (int(path.stem[6:]) for path in directory.glob("shard-*.npz") if path.stem[6:].isdigit())
     shard = max(completed, default=-1) + 1
-    stop_at = None if args.shards is None else shard + args.shards
-    checkpoint = None
-    stop = Event()
-    with ThreadPoolExecutor(max_workers=args.threads, thread_name_prefix="selfplay") as pool:
-        try:
-            while stop_at is None or shard < stop_at:
-                # Freeze one checkpoint for the games in this shard. Reload at the
-                # next complete harvest, when no in-flight root has partial predictions.
-                checkpoint = _load_checkpoint(path, device, checkpoint)
-                started = time.monotonic()
-                deals, search = np.random.SeedSequence([args.seed, args.worker, shard]).spawn(2)
-                assignments = list(enumerate(map(int, deals.generate_state(args.games_per_shard, dtype=np.uint64))))
-                thread_seeds = search.generate_state(args.threads, dtype=np.uint64)
-                futures = []
-                for lane in range(min(args.threads, len(assignments))):
-                    assigned = assignments[lane::args.threads]
-                    futures.append(pool.submit(
-                        _collect_games, assigned, min(len(assigned), args.games_per_engine),
-                        int(thread_seeds[lane]), config, checkpoint, device, stop,
-                    ))
-                records = {}
-                for future in as_completed(futures):
-                    records.update(future.result())
-                games = [records[index] for index, _ in assignments]
-                meta = dict(asdict(config), checkpoint_step=checkpoint.step, checkpoint_mtime_ns=checkpoint.mtime_ns,
-                            worker=args.worker, shard=shard, seed=args.seed, threads=args.threads,
-                            games_per_engine=args.games_per_engine, games_per_shard=args.games_per_shard,
-                            device=str(device))
-                positions = _write_shard(directory / f"shard-{shard:06d}.npz", games, meta)
-                simulations = sum(position.simulations for game in games for position in game.positions)
-                seconds = time.monotonic() - started
-                outcomes = [record.game.outcome for record in games]
-                print(json.dumps(dict(
-                    event="shard", worker=args.worker, shard=shard, checkpoint_step=checkpoint.step,
-                    games=len(games), positions=positions, simulations=simulations, seconds=round(seconds, 3),
-                    positions_per_second=round(positions / seconds, 1),
-                    simulations_per_second=round(simulations / seconds, 1),
-                    red=outcomes.count(1), black=outcomes.count(-1), draws=outcomes.count(0),
-                    capped=sum(record.game.capped for record in games),
-                )), flush=True)
-                shard += 1
-        finally:
-            stop.set()
+    state = _WorkerState(2 * args.games_per_shard)
+    server = _InferenceServer(state, _load_checkpoint(path, device, None), device, args)
+    # A new starting shard gives restarts a fresh stream. Each lane draws from its own
+    # child stream so OS scheduling does not change which deals that lane receives.
+    lane_seeds = np.random.SeedSequence([args.seed, args.worker, shard]).spawn(args.threads)
+    threads = [
+        Thread(name="selfplay-server", target=state.run, args=(server.serve,)),
+        Thread(name="selfplay-reload", target=state.run,
+               args=(_reload_checkpoints, path, device, server, args.reload_seconds)),
+        *(Thread(name=f"selfplay-lane-{index}", target=state.run,
+                 args=(_play_lane, seeds, args.games_per_engine, config, server))
+          for index, seeds in enumerate(lane_seeds)),
+    ]
+    started = []
+    previous = server.stats()
+    try:
+        for thread in threads:
+            thread.start()
+            started.append(thread)
+        _write_shards(directory, shard, args, config, server, previous)
+    except BaseException as error:
+        state.close(error)
+    finally:
+        state.close()
+        for thread in started:
+            thread.join()
+    if state.error is not None:
+        raise state.error
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -211,8 +508,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--run", type=Path, required=True, help="directory containing last.pt")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--worker", type=int, default=0)
-    parser.add_argument("--threads", type=int, default=1)
-    parser.add_argument("--games-per-engine", type=int, default=32)
+    parser.add_argument("--threads", type=int, default=8)
+    parser.add_argument("--games-per-engine", type=int, default=128)
     parser.add_argument("--simulations", type=int, default=defaults.simulations)
     parser.add_argument("--candidates", type=int, default=defaults.candidates)
     parser.add_argument("--fast-simulations", type=int, default=defaults.fast_simulations)
@@ -222,7 +519,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--temperature", type=float, default=defaults.temperature)
     parser.add_argument("--max-plies", type=int, default=defaults.max_plies)
     parser.add_argument("--games-per-shard", type=int, default=64)
-    parser.add_argument("--shards", type=int, help="number of new shards to write; omit to run continuously")
+    parser.add_argument("--shards", type=int, help="number of new shards to write before stopping")
+    parser.add_argument("--reload-seconds", type=float, default=30, help="checkpoint polling interval")
+    parser.add_argument("--max-batch-rows", type=int, default=4096, help="maximum merged inference batch rows")
+    parser.add_argument("--batch-wait-ms", type=float, default=2, help="maximum batching delay from the first arrival")
+    parser.add_argument("--compile", action="store_true", help="compile inference with bucketed input shapes")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--c-visit", type=float, default=defaults.c_visit)
@@ -231,12 +532,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--c-puct", type=float, default=defaults.c_puct)
     parser.add_argument("--max-simulations", type=int, default=defaults.max_simulations)
     parser.add_argument("--adaptive-margin", type=float, default=defaults.adaptive_margin)
-    parser.add_argument("--batch-size", type=int, default=defaults.batch_size, help="maximum inference request rows")
+    parser.add_argument("--batch-size", type=int, default=512, help="maximum inference request rows per engine")
     parser.add_argument("--tactical", action="store_true", default=defaults.tactical,
                         help="look for rule-proven terminal outcomes at the root")
     args = parser.parse_args(argv)
     if min(args.threads, args.games_per_engine, args.games_per_shard) < 1:
         parser.error("threads, games per engine and games per shard must be positive")
+    if min(args.batch_size, args.max_batch_rows) < 1:
+        parser.error("batch size and max batch rows must be positive")
+    if not math.isfinite(args.reload_seconds) or args.reload_seconds <= 0:
+        parser.error("reload seconds must be finite and positive")
+    if not math.isfinite(args.batch_wait_ms) or args.batch_wait_ms < 0:
+        parser.error("batch wait ms must be finite and nonnegative")
     if min(args.worker, args.seed) < 0 or (args.shards is not None and args.shards < 1):
         parser.error("worker and seed must be nonnegative and shards must be positive")
     if not 1 <= args.max_plies <= np.iinfo(np.int16).max:

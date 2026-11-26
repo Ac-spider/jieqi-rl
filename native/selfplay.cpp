@@ -74,6 +74,16 @@ selfplay::Budget make_budget(const js_budget& budget) {
     return {budget.simulations, budget.candidates, budget.max_simulations};
 }
 
+int request_rows(js_engine* engine, const js_rows* output, size_t* rows, bool yield_for_refill,
+                 char* error, size_t error_size) {
+    return guarded(error, error_size, [&] {
+        require(engine, rows);
+        validate_rows(output);
+        *rows = engine->engine.request(output->capacity, yield_for_refill);
+        for (size_t index = 0; index < *rows; ++index) write_row(engine->engine.row(index), *output, index);
+    });
+}
+
 }  // namespace
 
 extern "C" {
@@ -184,20 +194,28 @@ int js_engine_add_search(js_engine* engine, const js_game* game, const js_budget
 }
 
 int js_engine_request(js_engine* engine, const js_rows* output, size_t* rows, char* error, size_t error_size) {
-    return guarded(error, error_size, [&] {
-        require(engine, rows);
-        validate_rows(output);
-        *rows = engine->engine.request(output->capacity);
-        for (size_t index = 0; index < *rows; ++index) write_row(engine->engine.row(index), *output, index);
-    });
+    return request_rows(engine, output, rows, false, error, error_size);
+}
+
+int js_engine_stream_request(js_engine* engine, const js_rows* output, size_t* rows,
+                             char* error, size_t error_size) {
+    return request_rows(engine, output, rows, true, error, error_size);
 }
 
 int js_engine_respond(js_engine* engine, const float* logits, size_t rows, size_t columns,
                       size_t row_stride, size_t col_stride, const float* values,
                       size_t value_stride, char* error, size_t error_size) {
+    return js_engine_stream_respond(engine, logits, rows, columns, row_stride, col_stride,
+                                    values, value_stride, -1, error, error_size);
+}
+
+int js_engine_stream_respond(js_engine* engine, const float* logits, size_t rows, size_t columns,
+                             size_t row_stride, size_t col_stride, const float* values,
+                             size_t value_stride, int32_t checkpoint_step, char* error, size_t error_size) {
     return guarded(error, error_size, [&] {
         require(engine);
-        engine->engine.respond(logits, rows, columns, row_stride, col_stride, values, value_stride);
+        engine->engine.respond(logits, rows, columns, row_stride, col_stride, values, value_stride,
+                               checkpoint_step);
     });
 }
 
@@ -236,10 +254,16 @@ int js_engine_block(const js_engine* engine, size_t block, uint32_t* world, size
 }
 
 int js_engine_pop_position(js_engine* engine, char* error, size_t error_size) {
+    int32_t ignored;
+    return js_engine_stream_pop_position(engine, &ignored, error, error_size);
+}
+
+int js_engine_stream_pop_position(js_engine* engine, int32_t* checkpoint_step, char* error, size_t error_size) {
     return guarded(error, error_size, [&] {
-        require(engine);
+        require(engine, checkpoint_step);
         auto& queue = engine->engine.positions;
         if (queue.empty()) throw std::invalid_argument("no position to pop");
+        *checkpoint_step = queue.front().checkpoint_step;
         queue.pop_front();
     });
 }

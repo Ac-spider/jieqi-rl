@@ -104,6 +104,15 @@ JS_API int js_engine_request(js_engine* engine, const js_rows* output, size_t* r
 JS_API int js_engine_respond(js_engine* engine, const float* logits, size_t rows,
                              size_t columns, size_t row_stride, size_t col_stride,
                              const float* values, size_t value_stride, char* error, size_t error_size);
+/* Streaming requests yield zero rows when games finish, before starting the next
+   round. Harvest the results and refill the free slots before requesting again. */
+JS_API int js_engine_stream_request(js_engine* engine, const js_rows* output, size_t* rows,
+                                    char* error, size_t error_size);
+/* The checkpoint step is retained on every position whose root uses this reply. */
+JS_API int js_engine_stream_respond(js_engine* engine, const float* logits, size_t rows,
+                                    size_t columns, size_t row_stride, size_t col_stride,
+                                    const float* values, size_t value_stride, int32_t checkpoint_step,
+                                    char* error, size_t error_size);
 /* Peek at the front position, then pop it after reading any trace blocks.
    policy, visits and action_q have output->legal_stride elements; visits and
    action_q may be null. action_q uses NaN on unvisited actions. */
@@ -113,6 +122,8 @@ JS_API int js_engine_position(const js_engine* engine, const js_rows* output, js
 JS_API int js_engine_block(const js_engine* engine, size_t block, uint32_t* world, size_t* size,
                            int32_t* slots, double* values, size_t capacity, char* error, size_t error_size);
 JS_API int js_engine_pop_position(js_engine* engine, char* error, size_t error_size);
+JS_API int js_engine_stream_pop_position(js_engine* engine, int32_t* checkpoint_step,
+                                         char* error, size_t error_size);
 /* Finished game records are copied and removed in one call. */
 JS_API int js_engine_finished(js_engine* engine, js_finished* info, int16_t* actions,
                               size_t capacity, uint8_t* found, char* error, size_t error_size);

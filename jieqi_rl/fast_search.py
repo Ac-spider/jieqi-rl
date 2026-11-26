@@ -51,6 +51,7 @@ class PlayedPosition:
     game_id: int
     ply: int
     simulations: int
+    checkpoint_step: int = -1
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,6 +240,13 @@ def _load_library(path: Path) -> ct.CDLL:
         "engine_finished": [_PTR, pointer(_Finished), _PTR, _SIZE, pointer(_UINT8)],
         "engine_stats": [_PTR, pointer(_UINT64), pointer(_SIZE)],
     }
+    streaming_signatures = {
+        "engine_stream_request": signatures["engine_request"],
+        "engine_stream_respond": [*signatures["engine_respond"], _INT32],
+        "engine_stream_pop_position": [_PTR, pointer(_INT32)],
+    }
+    # The streaming ABI extends version 1. Nonstreaming callers can still use an older library.
+    signatures.update({name: args for name, args in streaming_signatures.items() if hasattr(lib, f"js_{name}")})
     for name, args in signatures.items():
         function = getattr(lib, f"js_{name}")
         function.argtypes = [*args, _PTR, _SIZE]
@@ -419,18 +427,26 @@ class FastEngine(_Handle):
     optionally splits a network batch into smaller requests without changing the search
     wave. Requests contain at most ``config.batch_size`` rows. Each engine belongs to
     one caller at a time. Native work releases the GIL.
+
+    With ``streaming=True``, a request also yields zero rows when finished games
+    leave slots to refill before the next round. Harvest before requesting again.
     """
 
     _kind = "engine"
 
     def __init__(
         self, config: SearchConfig = SearchConfig(), *, capacity: int = 1, seed: int = 0,
-        selfplay: bool = True, request_capacity: int | None = None,
+        selfplay: bool = True, request_capacity: int | None = None, streaming: bool = False,
     ):
         super().__init__()
+        if streaming and not selfplay:
+            raise ValueError("Streaming requires a self-play engine")
+        if streaming and not hasattr(self._lib, "js_engine_stream_request"):
+            raise RuntimeError("The self-play library lacks streaming support. Run python scripts/build_selfplay.py.")
         self.capacity = _integer(capacity, 1, _MAX_INT32, "capacity")
         self.config = config
         self._selfplay = selfplay
+        self._streaming = streaming
         full = _budget(config.simulations, config.candidates, config.max_simulations)
         fast = _budget(config.fast_simulations, config.fast_candidates, None)
         native = _Config(
@@ -501,13 +517,14 @@ class FastEngine(_Handle):
 
     def request(self) -> EncodedBatch:
         """Advance wave processing and borrow the rows that need network evaluation."""
-        self._call("request", self._open(), ct.byref(self._requests.rows), ct.byref(self._request_count))
+        operation = "stream_request" if self._streaming else "request"
+        self._call(operation, self._open(), ct.byref(self._requests.rows), ct.byref(self._request_count))
         batch = EncodedBatch(self._requests, self._request_count.value)
         self._pending_width = batch.legal_actions.shape[1]
         return batch
 
-    def respond(self, logits: np.ndarray, values: np.ndarray) -> None:
-        """Supply packed legal-order logits and mover-side expected outcomes."""
+    def respond(self, logits: np.ndarray, values: np.ndarray, *, checkpoint_step: int = -1) -> None:
+        """Supply packed logits and mover-side expected outcomes, tagging any streaming roots."""
         handle = self._open()
         rows = self._request_count.value
         if not rows:
@@ -516,10 +533,14 @@ class FastEngine(_Handle):
         if (logits.ndim != 2 or logits.shape[0] != rows or logits.shape[1] < self._pending_width
                 or values.shape != (rows,)):
             raise ValueError("Expected packed logits for all requested legal moves and one value per row")
-        self._call(
-            "respond", handle, logits.ctypes.data, rows, logits.shape[1], *_element_strides(logits),
-            values.ctypes.data, *_element_strides(values),
-        )
+        args = (handle, logits.ctypes.data, rows, logits.shape[1], *_element_strides(logits),
+                values.ctypes.data, *_element_strides(values))
+        if self._streaming:
+            self._call("stream_respond", *args, _integer(checkpoint_step, -1, _MAX_INT32, "checkpoint_step"))
+        else:
+            if checkpoint_step != -1:
+                raise ValueError("Checkpoint steps require a streaming engine")
+            self._call("respond", *args)
         self._request_count.value = 0
 
     def _peek_position(self) -> _Position | None:
@@ -536,15 +557,19 @@ class FastEngine(_Handle):
         if not self._selfplay:
             raise RuntimeError("harvest requires a self-play engine")
         handle = self._open()
+        checkpoint_step = _INT32(-1)
+        pop_args = ("stream_pop_position", handle, ct.byref(checkpoint_step)) if self._streaming else (
+            "pop_position", handle,
+        )
         positions: list[PlayedPosition] = []
         while (info := self._peek_position()) is not None:
             row = EncodedBatch(self._position_rows, 1)[0]
             count = len(row.legal_actions)
+            self._call(*pop_args)
             positions.append(PlayedPosition(
                 row, self._policy[:count], info.value, bool(info.full), info.selected,
-                info.game_id, info.ply, int(self._visits[:count].sum()),
+                info.game_id, info.ply, int(self._visits[:count].sum()), checkpoint_step.value,
             ))
-            self._call("pop_position", handle)
             self._position_rows = _RowBuffer(1)
             self._policy = np.empty(_MAX_LEGAL, dtype=np.float32)
 

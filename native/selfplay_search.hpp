@@ -120,6 +120,7 @@ struct PositionResult {
     Encoded encoded;
     uint64_t game_id;
     uint32_t ply;
+    int32_t checkpoint_step;
     std::vector<float> policy;
     std::vector<int32_t> visits;
     std::vector<double> action_q;
@@ -298,6 +299,7 @@ struct Root {
     size_t next_slot = 0;
     uint32_t next_world = 0;
     double baseline = 0;
+    int32_t checkpoint_step = -1;
     int32_t shortcut = -1;
     int8_t proof = 2;
     std::vector<BlockTrace> blocks;
@@ -384,7 +386,7 @@ public:
     size_t active() const { return slots_.size(); }
     uint64_t simulations() const { return simulations_; }
 
-    size_t request(size_t capacity) {
+    size_t request(size_t capacity, bool yield_for_refill = false) {
         if (requested_) throw std::logic_error("respond to the outstanding request first");
         if (!capacity) throw std::invalid_argument("request capacity must be positive");
         if (pending_offset_ < pending_.size()) return offer(capacity);
@@ -396,7 +398,9 @@ public:
             }
             select_blocks();
             if (searching_.empty()) {
+                const auto finished_before = games.size();
                 finish_round();
+                if (yield_for_refill && games.size() != finished_before) return 0;
             } else {
                 advance_waves();
                 if (!pending_.empty()) return offer(capacity);
@@ -411,7 +415,7 @@ public:
     }
 
     void respond(const float* logits, size_t rows, size_t columns, size_t row_stride,
-                 size_t col_stride, const float* values, size_t value_stride) {
+                 size_t col_stride, const float* values, size_t value_stride, int32_t checkpoint_step) {
         if (!requested_ || rows != requested_ || !logits || !values) {
             throw std::invalid_argument("respond requires logits and a value for every requested row");
         }
@@ -449,7 +453,7 @@ public:
                     search_detail::set_priors(*job.leaf, probabilities);
                     job.backup(job.leaf->turn ? -value : value);
                 } else {
-                    start_search(*job.slot, normalized, probabilities, value);
+                    start_search(*job.slot, normalized, probabilities, value, checkpoint_step);
                 }
             }
         }
@@ -529,9 +533,10 @@ private:
     }
 
     void start_search(Slot& slot, const std::vector<double>& logits,
-                      const std::vector<double>& probabilities, double value) {
+                      const std::vector<double>& probabilities, double value, int32_t checkpoint_step) {
         auto& root = *slot.root;
         root.baseline = value;
+        root.checkpoint_step = checkpoint_step;
         if (root.shortcut >= 0) return;
         search_detail::set_priors(root.node, probabilities);
         auto noise = slot.noise;
@@ -660,6 +665,7 @@ private:
         const auto& edges = root.node.edges;
         PositionResult result{
             .encoded = std::move(root.encoded), .game_id = slot.id, .ply = static_cast<uint32_t>(slot.game.ply()),
+            .checkpoint_step = root.checkpoint_step,
             .policy = std::vector<float>(edges.size()), .visits = {}, .action_q = {},
             .value = 0, .selected = 0, .full = root.full || !root.node.total, .proven = root.proof,
             .turn = root.node.turn, .trace = std::move(root.blocks),
