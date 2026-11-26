@@ -31,6 +31,7 @@ from .model import HISTORY_LENGTH, EncodedObservation, encode_observation
 
 FORMAT = 1
 MATE = 32000
+NO_SCORE = 2  # bound code of a search that completed no iteration: 0 exact, 1 lower, -1 upper otherwise
 _INFO = re.compile(r"^info depth (\d+)\b.*?\bscore (cp|mate) (-?\d+)( lowerbound| upperbound)?")
 _BOUNDS = {None: 0, " lowerbound": 1, " upperbound": -1}
 
@@ -102,7 +103,8 @@ class Jqe:
         lines = self._until("bestmove")
         infos = [info for info in map(parse_info, lines) if info is not None]
         if not infos:
-            raise RuntimeError(f"jqe reported no score: {lines[-3:]}")
+            # The node budget ran out inside the first iteration, so jqe has a move but no score.
+            return SearchLabel(parse_bestmove(lines[-1]), 0, NO_SCORE, 0)
         # The last completed iteration, unless the search ended on a fail high or low.
         depth, score, bound = next((info for info in reversed(infos) if info[2] == 0), infos[-1])
         return SearchLabel(parse_bestmove(lines[-1]), score, bound, depth)

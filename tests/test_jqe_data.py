@@ -31,6 +31,8 @@ _STUB = textwrap.dedent("""
             print("info string EvalFile loaded " + line.rsplit(" ", 1)[1])
         elif line == "isready":
             print("readyok")
+        elif line.startswith("go nodes") and sys.argv[1:] == ["silent"]:
+            print("bestmove h2e2")
         elif line.startswith("go nodes"):
             print("info depth 3 seldepth 4 multipv 1 score cp 12 nodes 10 pv h2e2")
             print("info depth 4 seldepth 6 multipv 1 score cp 40 lowerbound nodes 30 pv h2e2")
@@ -41,17 +43,19 @@ _STUB = textwrap.dedent("""
 """)
 
 
-def test_engine_reports_the_last_exact_iteration(tmp_path):
+@pytest.mark.parametrize("mode, expected", [((), (12, 0, 3)), (("silent",), (0, jqe_data.NO_SCORE, 0))])
+def test_engine_reports_the_last_exact_iteration(tmp_path, mode, expected):
     stub = tmp_path / "stub.py"
     stub.write_text(_STUB, encoding="utf-8")
-    engine = jqe_data.Jqe([sys.executable, str(stub)], "net.jqn", 16)
+    # A silent search ran out of nodes inside its first iteration: a move but no score.
+    engine = jqe_data.Jqe([sys.executable, str(stub), *mode], "net.jqn", 16)
     try:
         engine.new_game()
         with Game(3) as game:
             label = engine.search(game.observe(), 5000)
     finally:
         engine.close()
-    assert label == jqe_data.SearchLabel(action_code("h2e2"), 12, 0, 3)
+    assert label == jqe_data.SearchLabel(action_code("h2e2"), *expected)
 
 
 class _RandomEngine:
