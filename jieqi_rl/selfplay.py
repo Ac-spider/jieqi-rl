@@ -7,7 +7,7 @@ evaluations in the same search can use a newer checkpoint.
 from __future__ import annotations
 
 import argparse
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
@@ -68,19 +68,10 @@ def _bucket(size: int, limit: int) -> int:
     return min(limit, max(32, 1 << (size - 1).bit_length()))
 
 
-class _BatchEvaluator:
-    """Stage compact inputs and return independent, strided packed output slices."""
-
-    def __init__(self, device: torch.device | str, max_batch_rows: int, compile_model: bool = False):
-        self.device = torch.device(device)
-        self.max_batch_rows = max_batch_rows
-        self.compile_model = compile_model
-        self.predict = torch.compile(_predict, dynamic=True) if compile_model else _predict
-        self.cuda = self.device.type == "cuda"
-        self.history_columns = torch.arange(HISTORY_LENGTH, device=self.device)
-
+class _StagingBuffers:
+    def __init__(self, max_batch_rows: int, cuda: bool, copy_device: torch.device | None):
         def host(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
-            return torch.empty(shape, dtype=dtype, pin_memory=self.cuda)
+            return torch.empty(shape, dtype=dtype, pin_memory=cuda)
 
         self.fields = (
             ("board", host((max_batch_rows, SQUARES), torch.uint8)),
@@ -90,16 +81,15 @@ class _BatchEvaluator:
             ("black_to_move", host((max_batch_rows,), torch.bool)),
         )
         self.legal = host((max_batch_rows * _MAX_LEGAL,), torch.int16)
-        self.output = host((max_batch_rows * (_MAX_LEGAL + 1),), torch.float32) if self.cuda else None
+        self.output = host((max_batch_rows * (_MAX_LEGAL + 1),), torch.float32) if cuda else None
+        self.device_inputs = (
+            tuple(torch.empty_like(buffer, device=copy_device) for _, buffer in self.fields)
+            + (torch.empty_like(self.legal, device=copy_device),)
+        ) if copy_device is not None else None
 
-    @torch.inference_mode()
-    def evaluate(
-        self, model: PolicyValueNet, requests: Sequence[EncodedBatch],
-    ) -> list[tuple[np.ndarray, np.ndarray]]:
-        row_count = sum(map(len, requests))
-        width = max(request.legal_actions.shape[1] for request in requests)
-        rows = _bucket(row_count, self.max_batch_rows) if self.compile_model else row_count
-        width = _bucket(width, _MAX_LEGAL) if self.compile_model else width
+    def stage(
+        self, requests: Sequence[EncodedBatch], row_count: int, rows: int, width: int,
+    ) -> tuple[tuple[torch.Tensor, ...], list[tuple[int, int, int]]]:
         fields = [(name, buffer[:rows]) for name, buffer in self.fields]
         host_views = [(name, buffer.numpy()) for name, buffer in fields]
         legal = self.legal[:rows * width].view(rows, width)
@@ -120,25 +110,195 @@ class _BatchEvaluator:
                 view[row_count:] = 0
             legal_view[row_count:] = ACTIONS
 
-        inputs = [buffer for _, buffer in fields] + [legal]
-        board, features, history, counts, black, actions = (
-            buffer.to(device=self.device, non_blocking=self.cuda) for buffer in inputs
-        )
+        return tuple(buffer for _, buffer in fields) + (legal,), slices
+
+
+def _fine_bucket(size: int, multiple: int, limit: int) -> int:
+    return min(limit, ((size + multiple - 1) // multiple) * multiple)
+
+
+@dataclass(slots=True)
+class _CapturedForward:
+    graph: torch.cuda.CUDAGraph
+    inputs: tuple[torch.Tensor, ...]
+    output: torch.Tensor
+
+
+@dataclass(slots=True)
+class _SubmittedBatch:
+    slot: int
+    slices: list[tuple[int, int, int]]
+    rows: int
+    output: torch.Tensor
+    # Keep storage used by side streams and captured graphs alive until the reply completes.
+    model: PolicyValueNet
+    inputs: tuple[torch.Tensor, ...]
+    packed: torch.Tensor
+    captured: _CapturedForward | None
+
+
+class _BatchEvaluator:
+    """Stage compact inputs and return independent, strided packed output slices."""
+
+    def __init__(
+        self, device: torch.device | str, max_batch_rows: int, compile_model: bool = False, *,
+        cuda_graphs: bool = False, graph_row_multiple: int = 16, graph_cache_size: int = 2,
+        pipeline: bool = False,
+    ):
+        self.device = torch.device(device)
+        self.max_batch_rows = max_batch_rows
+        self.compile_model = compile_model
+        self.predict = torch.compile(_predict, dynamic=True) if compile_model else _predict
+        self.cuda = self.device.type == "cuda"
+        self.history_columns = torch.arange(HISTORY_LENGTH, device=self.device)
+        self.cuda_graphs = cuda_graphs
+        self.graph_row_multiple = graph_row_multiple
+        self.graph_cache_size = graph_cache_size
+        self.captures: OrderedDict[tuple[int, int], _CapturedForward] = OrderedDict()
+        self.warmups: OrderedDict[tuple[int, int], int] = OrderedDict()
+        self.graph_model: PolicyValueNet | None = None
+        self.buffers = [
+            _StagingBuffers(max_batch_rows, self.cuda, self.device if pipeline else None)
+            for _ in range(2 if pipeline else 1)
+        ]
+        self.free_slots = deque(range(len(self.buffers)))
+        self.compute_stream = torch.cuda.Stream(device=self.device) if cuda_graphs or pipeline else None
+        self.copy_streams = [torch.cuda.Stream(device=self.device) for _ in self.buffers] if pipeline else []
+        self.done = [torch.cuda.Event() for _ in self.buffers] if self.compute_stream is not None else []
+        if self.compute_stream is not None:
+            initial = torch.cuda.current_stream(self.device)
+            self.compute_stream.wait_stream(initial)
+            for stream in self.copy_streams:
+                stream.wait_stream(initial)
+
+    def _forward(self, model: PolicyValueNet, inputs: tuple[torch.Tensor, ...]) -> torch.Tensor:
+        board, features, history, counts, black, actions = inputs
         relative = self.history_columns - (HISTORY_LENGTH - counts[:, None])
         valid = relative >= 0
         indexes = relative.clamp_min_(0).unsqueeze(-1).expand(-1, -1, EVENT_BYTES)
         history = history.gather(1, indexes).masked_fill_(~valid.unsqueeze(-1), 0)
         batch = ModelInput(board.int(), features, history.int(), valid, black, actions.long())
-        packed = self.predict(model, batch)
-        if self.output is not None:
-            output = self.output[:rows * (width + 1)].view(rows, width + 1)
-            output.copy_(packed, non_blocking=True)
-            torch.cuda.current_stream(self.device).synchronize()
+        return self.predict(model, batch)
+
+    def clear_graphs(self) -> None:
+        self.captures.clear()
+        self.warmups.clear()
+        self.graph_model = None
+
+    def _capture_or_forward(
+        self, model: PolicyValueNet, inputs: tuple[torch.Tensor, ...], shape: tuple[int, int],
+    ) -> tuple[torch.Tensor, _CapturedForward | None]:
+        warmups = self.warmups.pop(shape, 0)
+        if warmups < 2:
+            self.warmups[shape] = warmups + 1
+            if len(self.warmups) > 32:
+                self.warmups.popitem(last=False)
+            return self._forward(model, inputs), None
+        if len(self.captures) == self.graph_cache_size:
+            self.captures.popitem(last=False)
+            self.warmups.clear()
+        if self.copy_streams:
+            # Both staging slots can feed this graph. Capture independent addresses.
+            inputs = tuple(tensor.clone() for tensor in inputs)
+        # Keep independent pools because requests can visit buckets in any order.
+        graph = torch.cuda.CUDAGraph()
+        # The background checkpoint loader can transfer unrelated tensors.
+        with torch.cuda.graph(graph, stream=self.compute_stream, capture_error_mode="thread_local"):
+            output = self._forward(model, inputs)
+        captured = _CapturedForward(graph, inputs, output)
+        self.captures[shape] = captured
+        graph.replay()
+        return output, captured
+
+    @torch.inference_mode()
+    def submit(self, model: PolicyValueNet, requests: Sequence[EncodedBatch]) -> _SubmittedBatch:
+        row_count = sum(map(len, requests))
+        width = max(request.legal_actions.shape[1] for request in requests)
+        rows = row_count
+        if self.compile_model:
+            rows = _bucket(rows, self.max_batch_rows)
+            width = _bucket(width, _MAX_LEGAL)
+        elif self.cuda_graphs:
+            rows = _fine_bucket(rows, self.graph_row_multiple, self.max_batch_rows)
+            width = _fine_bucket(width, 8, _MAX_LEGAL)
+            if model is not self.graph_model:
+                self.clear_graphs()
+                self.graph_model = model
+        shape = rows, width
+        captured = self.captures.get(shape)
+
+        slot = self.free_slots.popleft()
+        buffers = self.buffers[slot]
+        host_inputs, slices = buffers.stage(requests, row_count, rows, width)
+        caller = torch.cuda.current_stream(self.device) if self.cuda else None
+        compute = self.compute_stream if self.compute_stream is not None else caller
+        copy = self.copy_streams[slot] if self.copy_streams else compute
+        if self.compute_stream is not None:
+            compute.wait_stream(caller)
+        with torch.cuda.stream(copy) if copy is not None else nullcontext():
+            if buffers.device_inputs is not None:
+                inputs = tuple(buffer[:rows] for buffer in buffers.device_inputs[:-1]) + (
+                    buffers.device_inputs[-1][:rows * width].view(rows, width),
+                )
+            elif captured is not None:
+                inputs = captured.inputs
+            else:
+                inputs = None
+            if inputs is None:
+                inputs = tuple(buffer.to(device=self.device, non_blocking=self.cuda) for buffer in host_inputs)
+            else:
+                for device_input, host in zip(inputs, host_inputs, strict=True):
+                    device_input.copy_(host, non_blocking=True)
+        if self.copy_streams:
+            compute.wait_stream(copy)
+
+        with torch.cuda.stream(compute) if compute is not None else nullcontext():
+            if captured is not None:
+                self.captures.move_to_end(shape)
+                if self.copy_streams:
+                    for static, dynamic in zip(captured.inputs, inputs, strict=True):
+                        static.copy_(dynamic)
+                captured.graph.replay()
+                packed = captured.output
+            elif self.cuda_graphs:
+                packed, captured = self._capture_or_forward(model, inputs, shape)
+            else:
+                packed = self._forward(model, inputs)
+            if captured is not None and self.copy_streams:
+                # The next replay may reuse the graph output while this reply is copying.
+                packed = packed.clone()
+
+        output = packed
+        if buffers.output is not None:
+            output = buffers.output[:rows * (width + 1)].view(rows, width + 1)
+            if self.copy_streams:
+                copy.wait_stream(compute)
+            with torch.cuda.stream(copy):
+                output.copy_(packed, non_blocking=True)
+                if self.done:
+                    self.done[slot].record(copy)
+        return _SubmittedBatch(slot, slices, row_count, output, model, inputs, packed, captured)
+
+    def finish(self, submitted: _SubmittedBatch) -> list[tuple[np.ndarray, np.ndarray]]:
+        if self.cuda:
+            if self.done:
+                self.done[submitted.slot].synchronize()
+            else:
+                torch.cuda.current_stream(self.device).synchronize()
             # Lanes may still be consuming the previous reply when staging is reused.
-            output_array = output[:row_count].numpy().copy()
+            output_array = submitted.output[:submitted.rows].numpy().copy()
         else:
-            output_array = packed.numpy()
-        return [(output_array[lo:hi, :w], output_array[lo:hi, -1]) for lo, hi, w in slices]
+            output_array = submitted.output.numpy()
+        self.free_slots.append(submitted.slot)
+        return [(output_array[lo:hi, :w], output_array[lo:hi, -1]) for lo, hi, w in submitted.slices]
+
+    def ready(self, submitted: _SubmittedBatch) -> bool:
+        return self.done[submitted.slot].query()
+
+    def evaluate(
+        self, model: PolicyValueNet, requests: Sequence[EncodedBatch],
+    ) -> list[tuple[np.ndarray, np.ndarray]]:
+        return self.finish(self.submit(model, requests))
 
 
 @dataclass(frozen=True, slots=True)
@@ -286,13 +446,19 @@ class _InferenceServer:
             self.wait_seconds += time.monotonic() - work.arrived
             return None if self.state.stop.is_set() else work.reply
 
-    def _next_batch(self) -> tuple[list[_InferenceRequest], int, _Checkpoint]:
+    def _next_batch(
+        self, request_limit: int, *, in_flight: bool = False,
+    ) -> tuple[list[_InferenceRequest], int, _Checkpoint]:
         with self.state.condition:
-            self.state.condition.wait_for(lambda: self.state.stop.is_set() or self.pending)
+            wait_seconds = self.args.batch_wait_ms / 1000
+            deadline = time.monotonic() + wait_seconds if in_flight else math.inf
+            self.state.condition.wait_for(
+                lambda: self.state.stop.is_set() or self.pending, timeout=wait_seconds if in_flight else None,
+            )
             batch = []
             rows = 0
-            if not self.state.stop.is_set():
-                deadline = self.pending[0].arrived + self.args.batch_wait_ms / 1000
+            if self.pending and not self.state.stop.is_set():
+                deadline = min(deadline, self.pending[0].arrived + wait_seconds)
                 while not self.state.stop.is_set():
                     if self.pending:
                         count = len(self.pending[0].batch)
@@ -300,7 +466,7 @@ class _InferenceServer:
                             break
                         batch.append(self.pending.popleft())
                         rows += count
-                        if rows == self.args.max_batch_rows or len(batch) == self.args.threads:
+                        if rows == self.args.max_batch_rows or len(batch) == request_limit:
                             break
                     else:
                         remaining = deadline - time.monotonic()
@@ -310,22 +476,45 @@ class _InferenceServer:
             return batch, rows, self.checkpoint
 
     def serve(self) -> None:
-        evaluator = _BatchEvaluator(self.device, self.args.max_batch_rows, self.args.compile)
-        while not self.state.stop.is_set():
-            batch, rows, checkpoint = self._next_batch()
-            if self.state.stop.is_set():
-                return
-            started = time.monotonic()
-            replies = evaluator.evaluate(checkpoint.model, [work.batch for work in batch])
-            duration = time.monotonic() - started
-            step = _UNKNOWN_STEP if checkpoint.step is None else checkpoint.step
-            with self.state.condition:
-                self.batches += 1
-                self.rows += rows
-                self.inference_seconds += duration
-                for work, (logits, values) in zip(batch, replies, strict=True):
-                    work.reply = logits, values, step
-                self.state.condition.notify_all()
+        pipeline = self.args.inference_pipeline
+        evaluator = _BatchEvaluator(
+            self.device, self.args.max_batch_rows, self.args.compile, cuda_graphs=self.args.cuda_graphs,
+            graph_row_multiple=self.args.graph_row_multiple, graph_cache_size=self.args.graph_cache_size,
+            pipeline=pipeline,
+        )
+        # Reserve lanes for a second batch. With the same lane count this can reduce rows per batch.
+        request_limit = (self.args.threads + 1) // 2 if pipeline else self.args.threads
+        active = deque()
+        try:
+            while not self.state.stop.is_set():
+                if not active or not evaluator.ready(active[0][0]):
+                    batch, rows, checkpoint = self._next_batch(request_limit, in_flight=bool(active))
+                    if self.state.stop.is_set():
+                        break
+                    if batch:
+                        started = time.monotonic()
+                        submitted = evaluator.submit(checkpoint.model, [work.batch for work in batch])
+                        active.append((submitted, batch, rows, checkpoint.step, started))
+                        if pipeline and len(active) == 1:
+                            continue
+                submitted, batch, rows, checkpoint_step, started = active.popleft()
+                replies = evaluator.finish(submitted)
+                del submitted
+                duration = time.monotonic() - started
+                step = _UNKNOWN_STEP if checkpoint_step is None else checkpoint_step
+                with self.state.condition:
+                    self.batches += 1
+                    self.rows += rows
+                    self.inference_seconds += duration
+                    for work, (logits, values) in zip(batch, replies, strict=True):
+                        work.reply = logits, values, step
+                    self.state.condition.notify_all()
+        except BaseException as error:
+            self.state.close(error)
+            raise
+        finally:
+            for submitted, *_ in active:
+                evaluator.finish(submitted)
 
 
 def _reload_checkpoints(
@@ -524,6 +713,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-batch-rows", type=int, default=4096, help="maximum merged inference batch rows")
     parser.add_argument("--batch-wait-ms", type=float, default=2, help="maximum batching delay from the first arrival")
     parser.add_argument("--compile", action="store_true", help="compile inference with bucketed input shapes")
+    parser.add_argument("--cuda-graphs", action="store_true", help="capture frequently used CUDA inference shapes")
+    parser.add_argument("--graph-row-multiple", type=int, default=16, help="CUDA graph row bucket granularity")
+    parser.add_argument("--graph-cache-size", type=int, default=2, help="maximum cached CUDA graphs per worker")
+    parser.add_argument("--inference-pipeline", action="store_true",
+                        help="allow two CUDA batches in flight, with at most half the lanes per batch (rounded up)")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--c-visit", type=float, default=defaults.c_visit)
@@ -540,6 +734,14 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("threads, games per engine and games per shard must be positive")
     if min(args.batch_size, args.max_batch_rows) < 1:
         parser.error("batch size and max batch rows must be positive")
+    if min(args.graph_row_multiple, args.graph_cache_size) < 1:
+        parser.error("graph row multiple and cache size must be positive")
+    if (args.cuda_graphs or args.inference_pipeline) and torch.device(args.device).type != "cuda":
+        parser.error("CUDA graphs and the inference pipeline require a CUDA device")
+    if args.compile and (args.cuda_graphs or args.inference_pipeline):
+        parser.error("--compile cannot be combined with --cuda-graphs or --inference-pipeline")
+    if args.inference_pipeline and args.threads < 2:
+        parser.error("--inference-pipeline requires at least two lanes")
     if not math.isfinite(args.reload_seconds) or args.reload_seconds <= 0:
         parser.error("reload seconds must be finite and positive")
     if not math.isfinite(args.batch_wait_ms) or args.batch_wait_ms < 0:
