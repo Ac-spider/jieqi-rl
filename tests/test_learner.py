@@ -1,8 +1,10 @@
 import json
 import random
+from collections import Counter
 from dataclasses import asdict
 
 import numpy as np
+import pytest
 import torch
 
 from jieqi_rl import jqe_data, learner
@@ -94,7 +96,13 @@ def test_merged_batches_pad_to_one_width(tmp_path):
     assert set(merged) == set(one) and bool((merged["legal_actions"][:4, one["legal_actions"].shape[1]:] == ACTIONS).all())
 
 
-def test_learner_trains_publishes_and_resumes(tmp_path):
+def test_learner_trains_publishes_and_resumes(tmp_path, monkeypatch):
+    def inline_loader(dataset, *, batch_size, num_workers, pin_memory, **kwargs):
+        # Check the legacy loader topology while running inline in restricted Windows environments.
+        assert num_workers == (1 if isinstance(dataset, learner.JqeStream) else 0)
+        return torch.utils.data.DataLoader(dataset, batch_size=batch_size, pin_memory=pin_memory)
+
+    monkeypatch.setattr(learner, "DataLoader", inline_loader)
     selfplay, jqe, out = tmp_path / "sp", tmp_path / "jqe", tmp_path / "learner"
     for shard in range(3):
         _selfplay_shard(selfplay / "worker-000" / f"shard-{shard:06d}.npz", (20 + 2 * shard, 21 + 2 * shard))
@@ -159,3 +167,65 @@ def test_stopped_workers_leave_the_replay_window(tmp_path):
     window = learner.newest_shards([tmp_path], 4, stale_seconds=900)
     assert {path.parent.name for path in window} == {"worker-000", "worker-002"}
     assert [path.name for path in window if path.parent.name == "worker-000"] == ["shard-000004.npz", "shard-000005.npz"]
+
+
+def test_selfplay_validation_holds_out_workers_and_keeps_the_same_sample_on_resume(tmp_path, monkeypatch):
+    selfplay, archive, out = tmp_path / "sp", tmp_path / "archive", tmp_path / "learner"
+    training = selfplay / "worker-001" / "shard-000000.npz"
+    holdout = archive / "worker-001" / "shard-000000.npz"
+    train_rows = len(_selfplay_shard(training, (35,))["result"])
+    _selfplay_shard(holdout, (36, 37))
+    with np.load(holdout, allow_pickle=False) as data:
+        arrays = dict(data)
+    arrays["game_capped"][:] = (False, True)
+    arrays["result"] = np.where(arrays["game"] == 0, 1 - 2 * arrays["black_to_move"], 0).astype(np.int8)
+    np.savez_compressed(holdout, **arrays)
+    other_path = holdout.with_name("shard-000001.npz")
+    _selfplay_shard(other_path, (38,))
+    manifest = tmp_path / "holdout.json"
+    manifest.write_text(json.dumps([holdout.relative_to(tmp_path).as_posix()]), encoding="utf-8")
+    excluded = frozenset({holdout.parent.resolve()})
+    roots = [selfplay, selfplay / ".." / archive.name]
+    assert learner.newest_shards(roots, 1, excluded_workers=excluded) == [training]
+    assert learner.shard_count(roots, excluded_workers=excluded) == 1
+    loaded = Counter()
+    load_selfplay = learner.load_selfplay
+
+    def track_shard(path, *args, **kwargs):
+        loaded[path] += 1
+        return load_selfplay(path, *args, **kwargs)
+
+    monkeypatch.setattr(learner, "load_selfplay", track_shard)
+
+    config = ModelConfig.small()
+    init = tmp_path / "init.pt"
+    torch.save(dict(model=PolicyValueNet(config).state_dict(), model_config=asdict(config)), init)
+    draws = tmp_path / "draw.json"
+    draws.write_text("[[0.05, 0.15, 0.6], [0.06, 0.16, 0.7]]", encoding="utf-8")
+    flags = ["--selfplay", str(selfplay), str(archive), "--out", str(out), "--jqe-fraction", "0", "--batch", "4",
+             "--loader-workers", "0", "--log-every", "1", "--publish-every", "1", "--snapshot-every", "1",
+             "--min-positions", "4", "--warmup-steps", "1", "--selfplay-value-target", "lambda",
+             "--result-weight", "0.25", "--root-draw-fractions", str(draws),
+             "--value-reference", str(init), "--value-reference-weight", "0.5"]
+    learner.main([*flags, "--init", str(init), "--steps", "1", "--selfplay-val-manifest", str(manifest),
+                  "--selfplay-val-positions", "9"])
+    plan = out / "selfplay-validation.json"
+    assert json.loads(plan.read_text(encoding="utf-8")) == {"shards": [str(holdout.resolve())], "positions": 9}
+    learner.main([*flags, "--steps", "1"])
+    learner.main([*flags, "--steps", "2"])
+    events = [json.loads(line) for line in (out / "log.jsonl").read_text().splitlines()]
+    val = [event for event in events if event["event"] == "validation"]
+    expected = min(9, int((arrays["game"] == 0).sum()))
+    assert {event["step"] for event in val} == {0, 1, 2}
+    same_checkpoint = [event for event in val if event["step"] == 1]
+    assert len(same_checkpoint) == 3 and all(event == same_checkpoint[0] for event in same_checkpoint)
+    assert {event["val_selfplay_positions"] for event in val} == {expected}
+    assert {event["val_selfplay_positions_early"] for event in val} == {expected}
+    assert val[0]["val_selfplay_outcome_log_loss"] == pytest.approx(np.log(3), abs=1e-5)
+    assert val[0]["val_selfplay_outcome_brier"] == pytest.approx(2 / 3, abs=1e-5)
+    assert val[0]["val_selfplay_value_mse"] == 1.0
+    assert all(event["selfplay_generated"] == train_rows for event in events if event["event"] == "train")
+    assert all(event["value_reference_kl"] >= 0 for event in events if event["event"] == "train")
+    assert loaded == {training: 2, holdout: 3}
+    with pytest.raises(ValueError, match="must match the saved validation plan"):
+        learner.main([*flags, "--steps", "3", "--selfplay-val-positions", "10"])
