@@ -59,7 +59,8 @@ def concat_selfplay(parts: list[dict[str, np.ndarray]]) -> dict[str, np.ndarray]
     return joined
 
 
-def selfplay_batch(arrays: dict[str, np.ndarray], rows: np.ndarray, result_weight: float) -> dict[str, torch.Tensor]:
+def selfplay_batch(arrays: dict[str, np.ndarray], rows: np.ndarray, result_weight: float,
+                   value_weight: float = 1.0) -> dict[str, torch.Tensor]:
     """The distillation layout plus a soft policy target, its row weight and a result/root-value WDL target."""
     # Reuse the jqe collation for inputs by pointing "move" at the played move (always legal).
     shim = dict(arrays, move=arrays["selected"], score=np.zeros_like(arrays["selected"]),
@@ -85,6 +86,7 @@ def selfplay_batch(arrays: dict[str, np.ndarray], rows: np.ndarray, result_weigh
     weight = np.where(arrays["capped"][rows], 0.0, result_weight).astype(np.float32)[:, None]
     batch["wdl"] = torch.from_numpy(weight * outcome + (1 - weight) * searched)
     batch["target"] = torch.from_numpy(target.argmax(axis=1))
+    batch["value_weight"] = torch.full((len(rows),), float(value_weight))
     return batch
 
 
@@ -116,23 +118,31 @@ class JqeStream(distill.ShardStream):
             one_hot.scatter_(1, batch["target"][:, None], 1.0)
             batch["policy_target"] = one_hot
             batch["policy_weight"] = torch.ones(len(batch["target"]))
+            batch["value_weight"] = torch.ones(len(batch["target"]))
             yield batch
 
 
-def newest_shards(roots: list[Path], window: int) -> list[Path]:
-    """The newest shards of every worker by shard number, ``window`` in total, without a stat per file.
+def newest_shards(roots: list[Path], window: int, stale_seconds: float = 900) -> list[Path]:
+    """The newest shards of every live worker by shard number, ``window`` in total, one stat per worker.
 
     Workers number their shards consecutively and write at similar rates, so the newest numbers of each
-    worker approximate the newest shards overall.
+    worker approximate the newest shards overall. A worker whose newest shard is ``stale_seconds`` older
+    than the newest shard of any worker has stopped, and its old shards leave the window.
     """
     by_worker = []
     for directory in _worker_directories(roots):
         names = sorted(entry.name for entry in os.scandir(directory)
                        if entry.name.startswith("shard-") and entry.name.endswith(".npz"))
         if names:
-            by_worker.append((Path(directory), names))
+            try:
+                written = os.stat(os.path.join(directory, names[-1])).st_mtime
+            except FileNotFoundError:
+                continue
+            by_worker.append((Path(directory), names, written))
     if not by_worker:
         return []
+    latest = max(written for _, _, written in by_worker)
+    by_worker = [(directory, names) for directory, names, written in by_worker if written >= latest - stale_seconds]
     share = max(1, window // len(by_worker))
     return [directory / name for directory, names in by_worker for name in names[-share:]]
 
@@ -156,8 +166,10 @@ class SelfplayStream(IterableDataset):
     """Uniform samples from the newest self-play shards; the listing refreshes at most once a minute."""
 
     def __init__(self, roots: list[Path], batch_size: int, *, window_shards: int, shards_per_group: int,
-                 result_weight: float, seed: int, rank: int, world_size: int, refresh_seconds: float = 60) -> None:
+                 result_weight: float, seed: int, rank: int, world_size: int, refresh_seconds: float = 60,
+                 value_weight: float = 1.0) -> None:
         super().__init__()
+        self.value_weight = value_weight
         self.roots, self.batch_size, self.window_shards = roots, batch_size, window_shards
         self.shards_per_group, self.result_weight = shards_per_group, result_weight
         self.seed, self.rank, self.world_size = seed, rank, world_size
@@ -182,7 +194,8 @@ class SelfplayStream(IterableDataset):
                 continue
             order = rng.permutation(len(arrays["result"]))
             for first in range(0, len(order) - self.batch_size + 1, self.batch_size):
-                yield selfplay_batch(arrays, order[first:first + self.batch_size], self.result_weight)
+                yield selfplay_batch(arrays, order[first:first + self.batch_size], self.result_weight,
+                                     self.value_weight)
 
 
 class GeneratedPositions:
@@ -224,12 +237,16 @@ def losses(heads, batch, device, smoothing: float):
     uniform = -log_policy.sum(dim=1) / legal.sum(dim=1)
     per_row = (1 - smoothing) * cross + smoothing * uniform
     policy = (per_row * weight).sum() / weight.sum().clamp_min(1.0)
+    # Rows with zero value weight (for example self-play rows) teach the policy only.
+    value_weight = batch["value_weight"].to(device, non_blocking=True)
+    value_total = value_weight.sum().clamp_min(1.0)
     outcome_log = outcome.float().log_softmax(dim=-1)
-    outcome_loss = -(wdl * outcome_log).sum(dim=1).mean()
-    shaped_loss = -(wdl * shaped.float().log_softmax(dim=-1)).sum(dim=1).mean()
+    outcome_loss = (-(wdl * outcome_log).sum(dim=1) * value_weight).sum() / value_total
+    shaped_loss = (-(wdl * shaped.float().log_softmax(dim=-1)).sum(dim=1) * value_weight).sum() / value_total
     with torch.no_grad():
         probabilities = outcome_log.exp()
-        value_error = ((probabilities[:, 0] - probabilities[:, 2]) - (wdl[:, 0] - wdl[:, 2])).square().mean()
+        value_error = ((((probabilities[:, 0] - probabilities[:, 2]) - (wdl[:, 0] - wdl[:, 2])).square()
+                        * value_weight).sum() / value_total)
         agreement = ((logits.argmax(dim=-1) == target.argmax(dim=-1)).float() * weight).sum() / weight.sum().clamp_min(1)
     return policy, outcome_loss, shaped_loss, dict(policy=(cross * weight).sum() / weight.sum().clamp_min(1.0),
                                                    accuracy=agreement, value_mse=value_error)
@@ -279,7 +296,8 @@ def train(args) -> None:
     if selfplay_rows:
         loaders.append(DataLoader(SelfplayStream(
             selfplay_roots, selfplay_rows, window_shards=args.window_shards, shards_per_group=args.shards_per_group,
-            result_weight=args.result_weight, seed=args.seed + 7919 * step, rank=rank, world_size=world_size),
+            result_weight=args.result_weight, seed=args.seed + 7919 * step, rank=rank, world_size=world_size,
+            value_weight=args.selfplay_value_weight),
             batch_size=None, num_workers=args.loader_workers, pin_memory=device.type == "cuda",
             prefetch_factor=4 if args.loader_workers else None, persistent_workers=args.loader_workers > 0,
             multiprocessing_context=context if args.loader_workers else None))
@@ -398,6 +416,7 @@ def parse_args(argv=None):
                             snapshot_every=2500, val_positions=65_536, seed=1).items():
         parser.add_argument(f"--{name.replace('_', '-')}", type=int, default=value)
     for name, value in dict(lr=2e-4, weight_decay=0.05, grad_norm=1.0, label_smoothing=0.0, jqe_fraction=0.5,
+                            selfplay_value_weight=1.0,
                             score_weight=0.7, result_weight=0.75, outcome_weight=1.0, shaped_weight=0.25, reuse=4.0,
                             hours=1000.0).items():
         parser.add_argument(f"--{name.replace('_', '-')}", type=float, default=value)
