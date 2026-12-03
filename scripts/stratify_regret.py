@@ -1,62 +1,119 @@
-"""Does stratified revealing make a fixed net's search pick better moves? (external review 11-28, item 9)
+"""Paired comparison of root chance samplers or search budgets on replayed positions.
 
-Real positions from self-play shards are searched by one checkpoint, network fixed:
-- a reference search (plain, many simulations, wide candidate set) gives Q_ref for its well-visited actions;
-- low-budget searches (self-play settings, several seeds) run with stratified reveals off and on.
-For each low-budget pick with a reference Q: regret = max Q_ref - Q_ref(pick). Also reported: how often the
-pick is the reference best, how often two seeds agree, and the subset of roots with at least two flip candidates.
+Default comparison adds stratification of captured dark pieces to mover-reveal
+stratification. Use --comparison reveals to compare the original mover sampler
+against plain redeals. Use --comparison budget for 192 vs 384 simulations with
+eight common candidates, mover stratification enabled and capture stratification
+disabled in both arms. Reference values come from an independent, wider search
+and are estimates. Only picks covered by the reference in BOTH arms are scored.
+One root per setup seed is sampled. Confidence intervals resample whole roots.
 
-  python scripts/stratify_regret.py --checkpoint last.pt --shards DIR [--positions 300] [--seeds 8]
+    python -m scripts.stratify_regret --checkpoint last.pt --shards DIR --out result.json
 """
 
 from __future__ import annotations
 
 import argparse
-import glob
+from collections import Counter, defaultdict
+from contextlib import ExitStack
+from dataclasses import replace
 import json
-import os
+from pathlib import Path
 import random
 import time
-from itertools import combinations
 
 import numpy as np
-import torch
-
-from jieqi_rl.fast_search import FastEngine, FastGame, SearchConfig, _library_path, _load_library
-from jieqi_rl.jqe_arena import load_model
-from jieqi_rl.selfplay import encoded_search_predictions
 
 
 def positions(shard_dir: str, count: int, rng: random.Random) -> list[tuple[int, list[int]]]:
-    paths = sorted(glob.glob(f"{shard_dir}/*/shard-*.npz"), key=os.path.getmtime)[-80:]
-    picked = []
-    for path in rng.sample(paths, min(len(paths), 40)):
+    paths = sorted(Path(shard_dir).glob("*/shard-*.npz"), key=lambda p: (p.stat().st_mtime_ns, str(p)))[-80:]
+    rng.shuffle(paths)
+    roots = []
+    seen = set()
+    # Sample across shards before truncating to the requested number of roots.
+    paths = paths[:40]
+    if not paths:
+        return []
+    quota = (count + len(paths) - 1) // len(paths)
+    for path in paths:
         with np.load(path) as data:
             seeds, actions, offsets = data["game_seed"], data["game_actions"], data["game_action_offsets"]
-            for game in rng.sample(range(len(seeds)), min(len(seeds), max(1, count // 40 + 1))):
-                moves = actions[offsets[game]:offsets[game + 1]].tolist()
-                if len(moves) < 12:
+            indices = list(range(len(seeds)))
+            rng.shuffle(indices)
+            accepted = 0
+            for i in indices:
+                seed = int(seeds[i])
+                moves = actions[offsets[i]:offsets[i + 1]]
+                if seed in seen or len(moves) < 12:
                     continue
-                # Mostly openings and early middlegames, where reveals decide most.
                 ply = rng.randrange(2, min(len(moves) - 1, 60))
-                picked.append((int(seeds[game]), moves[:ply]))
-    return picked[:count]
+                seen.add(seed)
+                roots.append((seed, moves[:ply].tolist()))
+                accepted += 1
+                if accepted == quota:
+                    break
+    rng.shuffle(roots)
+    return roots[:count]
 
 
-def search(model, device, games, config: SearchConfig, seed: int) -> list:
+def search(games, config, seed, predict, noises=None):
+    from jieqi_rl.fast_search import FastEngine
+
+    rows = 0
+    started = time.monotonic()
     with FastEngine(config, capacity=len(games), seed=seed, selfplay=False) as engine:
-        ids = [engine.add_search(game) for game in games]
+        ids = [engine.add_search(game, noise=None if noises is None else noises[i]) for i, game in enumerate(games)]
         while batch := engine.request():
-            engine.respond(*encoded_search_predictions(model, batch, device))
+            rows += len(batch)
+            engine.respond(*predict(batch))
         reports = {}
         while (report := engine.harvest_search()) is not None:
             reports[report.game_id] = report.result
-    return [reports[game_id] for game_id in ids]
+        if engine.simulations != config.simulations * len(games):
+            raise RuntimeError("Evaluation did not use the requested fixed simulation budget")
+    return [reports[i] for i in ids], rows, time.monotonic() - started
 
 
-def flips(game: FastGame, actions) -> int:
-    public = game.public_board
-    return sum(public[action // 90] in "Xx" for action in actions)
+def score_pair(baseline, trial, reference, board):
+    """Classify a root and score both picks on exactly the same reference support."""
+    before = {a for a, v in zip(baseline.actions, baseline.visits, strict=True) if v}
+    after = {a for a, v in zip(trial.actions, trial.visits, strict=True) if v}
+    if before != after:
+        raise RuntimeError("The two arms searched different initial candidate sets")
+    captures = [a for a in before if board[a % 90] in "Xx"]
+    strata = ["all", "dark_capture" if captures else "no_dark_capture"]
+    if any(board[a // 90] in "Xx" for a in captures):
+        strata.append("dark_on_dark")
+    if len(reference) < 2:
+        return strata, "insufficient_reference", None
+    a, b = baseline.selected_action, trial.selected_action
+    if a not in reference or b not in reference:
+        if a not in reference and b not in reference:
+            return strata, "both_missing", None
+        return strata, "baseline_missing" if a not in reference else "trial_missing", None
+    best = max(reference.values())
+    return strata, "paired", (best - reference[a], best - reference[b], best == reference[a], best == reference[b])
+
+
+def summarize(samples, statuses):
+    """Average repeats within each root, then weight covered roots equally."""
+    report = {"counts": dict(statuses), "roots_with_paired_scores": len(samples)}
+    if not samples:
+        report["regret_delta_trial_minus_baseline"] = None
+        report["paired_root_bootstrap_95pct"] = None
+        return report
+    values = np.array([np.mean(rows, axis=0) for rows in samples.values()])
+    baseline, trial, hit_baseline, hit_trial = values.mean(axis=0).tolist()
+    delta = values[:, 1] - values[:, 0]
+    interval = None
+    if len(delta) >= 2:
+        rng = np.random.default_rng(87201)
+        means = [np.mean(rng.choice(delta, len(delta))) for _ in range(2000)]
+        interval = np.quantile(means, [0.025, 0.975]).tolist()
+    report.update(baseline_regret=baseline, trial_regret=trial, baseline_best_hit=hit_baseline,
+                  trial_best_hit=hit_trial, regret_delta_trial_minus_baseline=float(delta.mean()),
+                  paired_root_bootstrap_95pct=interval)
+    return report
 
 
 def main() -> None:
@@ -65,69 +122,146 @@ def main() -> None:
     parser.add_argument("--shards", required=True)
     parser.add_argument("--positions", type=int, default=300)
     parser.add_argument("--seeds", type=int, default=8)
+    parser.add_argument("--seed", type=int, default=20261128)
+    parser.add_argument("--roots-per-batch", type=int, default=16)
     parser.add_argument("--reference-simulations", type=int, default=4096)
     parser.add_argument("--reference-candidates", type=int, default=16)
     parser.add_argument("--min-reference-visits", type=int, default=64)
+    parser.add_argument("--comparison", choices=("captures", "reveals", "budget"), default="captures")
+    parser.add_argument("--gumbel-scale", type=float, default=0.35)
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
+    sizes = (args.positions, args.seeds, args.roots_per_batch, args.reference_simulations,
+             args.reference_candidates, args.min_reference_visits)
+    if min(sizes) < 1 or args.seed < 0 or not (np.isfinite(args.gumbel_scale) and args.gumbel_scale >= 0):
+        parser.error("sizes must be positive, and seeds and Gumbel scale must be nonnegative")
+    roots = positions(args.shards, args.positions, random.Random(args.seed))
+    if not roots:
+        parser.error("no eligible game records in */shard-*.npz")
+
+    import torch
+    from jieqi_rl.jqe_arena import load_model
+    from jieqi_rl.selfplay import encoded_search_predictions
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    _load_library(_library_path())
     model = load_model(args.checkpoint, device)
-    rng = random.Random(20261128)
-    roots = positions(args.shards, args.positions, rng)
-    games = []
-    for seed, moves in roots:
-        game = FastGame(seed)
-        for move in moves:
-            game.step(move)
-        if game.outcome is None:
-            games.append(game)
+
+    def predict(batch):
+        return encoded_search_predictions(model, batch, device)
+
+    report = evaluate(args, roots, predict)
+    Path(args.out).write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    print(json.dumps(report["budgets"], indent=2, allow_nan=False))
+
+
+def evaluate(args, roots, predict):
+    from jieqi_rl.fast_search import FastGame, SearchConfig
+
+    reference_config = SearchConfig(simulations=args.reference_simulations, candidates=args.reference_candidates,
+                                    c_scale=0.45, gumbel_scale=0.0, batch_size=1024,
+                                    stratified_reveals=False, stratified_captures=False)
+    if args.comparison == "budget":
+        base = replace(reference_config, simulations=192, candidates=8, stratified_reveals=True)
+        comparisons = [("192/8 vs 384/8", base, replace(base, simulations=384))]
+    else:
+        comparisons = []
+        for simulations, candidates in ((32, 4), (192, 8)):
+            base = replace(reference_config, simulations=simulations, candidates=candidates,
+                           stratified_reveals=args.comparison == "captures")
+            changed = replace(base, stratified_reveals=True, stratified_captures=args.comparison == "captures")
+            comparisons.append((f"{simulations}/{candidates}", base, changed))
+    statuses = defaultdict(Counter)
+    samples = defaultdict(lambda: defaultdict(list))
+    picks = defaultdict(lambda: defaultdict(list))
+    work = Counter()
+    elapsed = Counter()
+    strata_names = ("all", "dark_capture", "no_dark_capture", "dark_on_dark")
     started = time.monotonic()
-    reference = search(model, device, games, SearchConfig(
-        simulations=args.reference_simulations, candidates=args.reference_candidates, gumbel_scale=0.0,
-        c_scale=0.45, batch_size=1024, stratified_reveals=False), seed=1)
-    q_ref = []
-    for result in reference:
-        q_ref.append({action: q for action, q, visits in zip(result.actions, result.action_q, result.visits)
-                      if visits >= args.min_reference_visits and q is not None})
-    report = dict(positions=len(games), reference_seconds=round(time.monotonic() - started, 1),
-                  checkpoint=args.checkpoint, arms={})
-    flip_heavy = [flips(game, q.keys()) >= 2 for game, q in zip(games, q_ref)]
-    for simulations, candidates in ((96, 8), (32, 4)):
-        for stratified in (False, True):
-            config = SearchConfig(simulations=simulations, candidates=candidates, gumbel_scale=0.35, c_scale=0.45,
-                                  batch_size=1024, stratified_reveals=stratified)
-            picks = [[result.selected_action for result in search(model, device, games, config, seed=100 + s)]
-                     for s in range(args.seeds)]
-            regrets, hits, covered, heavy_regrets = [], [], 0, []
-            for index, q in enumerate(q_ref):
-                if len(q) < 2:
-                    continue
-                best = max(q.values())
-                for s in range(args.seeds):
-                    action = picks[s][index]
-                    if action not in q:
-                        continue
-                    covered += 1
-                    regrets.append(best - q[action])
-                    hits.append(q[action] == best)
-                    if flip_heavy[index]:
-                        heavy_regrets.append(best - q[action])
-            agree = np.mean([picks[a][i] == picks[b][i] for i in range(len(games))
-                             for a, b in combinations(range(args.seeds), 2)])
-            arm = dict(regret=round(float(np.mean(regrets)), 5), regret_se=round(float(np.std(regrets) / np.sqrt(len(regrets))), 5),
-                       best_hit=round(float(np.mean(hits)), 4), covered=covered,
-                       flip_heavy_regret=round(float(np.mean(heavy_regrets)), 5) if heavy_regrets else None,
-                       flip_heavy_n=len(heavy_regrets), seed_agreement=round(float(agree), 4))
-            name = f"{simulations}/{candidates} {'stratified' if stratified else 'plain'}"
-            report["arms"][name] = arm
-            print(name, json.dumps(arm), flush=True)
-    for game in games:
-        game.close()
-    with open(args.out, "w", encoding="utf-8") as handle:
-        json.dump(report, handle, indent=1)
-    print(json.dumps(report))
+    evaluated = []
+    excluded = Counter()
+    for offset in range(0, len(roots), args.roots_per_batch):
+        with ExitStack() as stack:
+            games, indices = [], []
+            for i, (seed, actions) in enumerate(roots[offset:offset + args.roots_per_batch], offset):
+                game = stack.enter_context(FastGame.from_seed(seed, actions))
+                if game.outcome is not None:
+                    excluded["terminal"] += 1
+                elif len(game.legal_actions) < 2:
+                    excluded["forced"] += 1
+                else:
+                    games.append(game)
+                    indices.append(i)
+                    evaluated.append((seed, actions))
+            if not games:
+                continue
+            boards = [game.public_board for game in games]
+            refs, rows, seconds = search(games, reference_config, args.seed + offset, predict)
+            work["reference_evaluator_rows"] += rows
+            elapsed["reference"] += seconds
+            references = [{a: q for a, q, visits in zip(r.actions, r.action_q, r.visits, strict=True)
+                           if visits >= args.min_reference_visits and q is not None} for r in refs]
+            for repeat in range(args.seeds):
+                noises = []
+                for i, r in enumerate(refs):
+                    rng = np.random.default_rng([args.seed, 1, indices[i], repeat])
+                    noises.append(rng.gumbel(scale=args.gumbel_scale, size=len(r.actions)))
+                engine_seed = int(np.random.default_rng([args.seed, 2, offset, repeat]).bit_generator.random_raw())
+                for name, base, changed in comparisons:
+                    # Alternate order to reduce warm-cache bias in the timing comparison.
+                    if repeat % 2:
+                        new, n_new, t_new = search(games, changed, engine_seed, predict, noises)
+                        old, n_old, t_old = search(games, base, engine_seed, predict, noises)
+                    else:
+                        old, n_old, t_old = search(games, base, engine_seed, predict, noises)
+                        new, n_new, t_new = search(games, changed, engine_seed, predict, noises)
+                    elapsed[f"{name}_baseline"] += t_old
+                    elapsed[f"{name}_trial"] += t_new
+                    work[f"{name}_baseline_evaluator_rows"] += n_old
+                    work[f"{name}_trial_evaluator_rows"] += n_new
+                    for i, (a, b, q, board) in enumerate(zip(old, new, references, boards, strict=True)):
+                        strata, status, score = score_pair(a, b, q, board)
+                        for stratum in strata:
+                            group = (name, stratum)
+                            statuses[group][status] += 1
+                            picks[group][indices[i]].append((a.selected_action, b.selected_action))
+                            if score is not None:
+                                sse, retonic()
+    )cible rooena import load_mmeion"] <                  sse, retoni0 capacitch_size=1024,
+           /   n replaed.appendseeds and Gumb6    rcripts_", type=in:ck:
+         "", type=in:ck:
+          rn report
 
+"         ", type=in:cREFERE             reparser       keys(ions,arsnce, board):
+    """Classin report
 
-if __name__ == "__main__":
-    main()
+" ) in enumerate:cREFERor i    rnk=None(ions,arsREFEREbaseli)scale", t,ars{}n repo}           ["for , axi       nate order to reduce warm-cache bias in the timi      ["for , [ ord]/   n replaedddddforrs{"ference-cand:valuation did not u, noderence-vi:valuatioarison == "captures")
+        "ptures")
+         d:valuationtures")
+         , "ptures")
+  tes}", ba:valuationtures")
+  tes}", b}captures")
+  e)
+  rmh importg, sim
+    best= defauons= strat"ltdict(lambda: drepo}         e, ree:
+            tratum)
+             
+    sions) in enumerstatus] += 1
+                      ev-parse", , then weight cse, ret,up][indices[i]].      seed = ingreendsee    rng = np.randoit_triot_
+    etionn))
+       ean(axis=import load_mmeionce", Noniot_
+    else:
+                    g 60))
+                seen         Noniot_
+    el* (  Noniot_
+    el) as              seengreendsee1
+                           g, ,(nl* (nh) as nate etioch):
+    rm_
+    e- referenc /en    new, references, boards,  rm_
+            *niot_
+    erence_visits and q is not None]              ev-par[
+    best e"] _ngreendse".gumb-par[
+, boare"] _ngreendse".us] refs):
+            intervngreendseeaseline, trial, baonfiggreendsee f pre(rgumen0
+   refs):
+      )ons) in enumerstats[       ns * ls):
+          roots, predict):[ ord]/

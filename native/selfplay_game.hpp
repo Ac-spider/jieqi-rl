@@ -251,7 +251,9 @@ class Game {
     std::array<std::array<Pool, 2>, 2> pools_{}; // Indexed first by viewer, then by side.
     std::array<std::array<game_detail::CapturedDark, 15>, 2> captured_dark_{};
     std::array<std::uint8_t, 2> captured_count_{};
-    std::array<std::uint64_t, 2> history_hash_{};
+    // Rolling hashes of the packed history seen by red (0), black (1) and the public (2), which sees no
+    // captured dark identity at all.
+    std::array<std::uint64_t, 3> history_hash_{};
 
     const jieqi::Position& position() const { return frame_->position; }
 
@@ -263,6 +265,19 @@ class Game {
 
     static void validate_viewer(int viewer) {
         if (viewer != 0 && viewer != 1) throw std::invalid_argument("viewer must be 0 or 1");
+    }
+
+    Event rooted_event(const Frame& frame, std::size_t frame_ply, int viewer, std::size_t since) const {
+        auto event = frame.event;
+        if (event[5]) {
+            event[4] = event[2] == viewer && frame_ply > since ? identities_[event[1]] : game_detail::unknown_capture;
+        }
+        return event;
+    }
+
+    // Packed histories and their hashes also exist for the public view (2): every captured dark identity masked.
+    static void validate_key_view(int view) {
+        if (view < 0 || view > 2) throw std::invalid_argument("history view must be 0, 1 or 2 (public)");
     }
 
 public:
@@ -350,6 +365,48 @@ public:
             if (event[3]) pools_[viewer][actor].remove(event[3]);
             if (captured_dark) pools_[viewer][1 - actor].remove(visible[4]);
         }
+        history_hash_[2] = history_hash_[2] * event_multiplier + event_key(event_for(*frame_, 2));
+    }
+
+    // The history `viewer` saw, with its private captures made at or before ply `since` masked: the view a
+    // search rooted at ply `since` can key on, because only later private captures follow from the search's
+    // own moves. Equal to packed(2) for `since == ply()` and to packed(viewer) for `since == 0`.
+    std::uint64_t rooted_hash(int viewer, std::size_t since) const {
+        using namespace game_detail;
+        validate_viewer(viewer);
+        auto hash = history_hash_[2];
+        const int victim = 1 - viewer;
+        for (int index = 0; index < captured_count_[victim]; ++index) {
+            const auto capture = captured_dark_[victim][index];
+            if (capture.ply <= since) continue;
+            hash += (static_cast<std::uint64_t>(identities_[capture.square]) - unknown_capture)
+                    * capture_multiplier * event_weight(ply() - capture.ply);
+        }
+        return hash;
+    }
+
+    std::string rooted_packed(int viewer, std::size_t since) const {
+        validate_viewer(viewer);
+        std::string result(ply() * Event{}.size(), '\0');
+        const auto* frame = frame_.get();
+        auto frame_ply = ply();
+        for (auto end = result.size(); end; end -= Event{}.size(), frame = frame->parent.get(), --frame_ply) {
+            const auto event = rooted_event(*frame, frame_ply, viewer, since);
+            std::memcpy(result.data() + end - event.size(), event.data(), event.size());
+        }
+        return result;
+    }
+
+    bool rooted_packed_equals(int viewer, std::size_t since, std::string_view bytes) const {
+        validate_viewer(viewer);
+        if (bytes.size() != ply() * Event{}.size()) return false;
+        const auto* frame = frame_.get();
+        auto frame_ply = ply();
+        for (auto end = bytes.size(); end; end -= Event{}.size(), frame = frame->parent.get(), --frame_ply) {
+            const auto event = rooted_event(*frame, frame_ply, viewer, since);
+            if (std::memcmp(bytes.data() + end - event.size(), event.data(), event.size())) return false;
+        }
+        return true;
     }
 
     std::string public_board() const { return position().public_board(); }
@@ -365,12 +422,12 @@ public:
     }
 
     std::uint64_t packed_hash(int viewer) const {
-        validate_viewer(viewer);
+        validate_key_view(viewer);
         return history_hash_[viewer];
     }
 
     std::string packed(int viewer) const {
-        validate_viewer(viewer);
+        validate_key_view(viewer);
         std::string result(ply() * Event{}.size(), '\0');
         const auto* frame = frame_.get();
         for (auto end = result.size(); end; end -= Event{}.size(), frame = frame->parent.get()) {
@@ -381,7 +438,7 @@ public:
     }
 
     bool packed_equals(int viewer, std::string_view bytes) const {
-        validate_viewer(viewer);
+        validate_key_view(viewer);
         if (bytes.size() != ply() * Event{}.size()) return false;
         const auto* frame = frame_.get();
         for (auto end = bytes.size(); end; end -= Event{}.size(), frame = frame->parent.get()) {
@@ -442,44 +499,99 @@ public:
     // hidden pieces: its dark pieces on the board and its dark pieces the opponent captured unseen.
     const std::array<std::uint8_t, 6>& own_hidden_identities() const { return pools_[turn()][turn()].candidates; }
 
-    // In a sampled world, give the mover's hidden piece on `square` the identity `kind` (1-6) by swapping with a
-    // uniformly chosen other hidden piece of the mover that holds it. Applied to a uniform redeal this yields a
-    // uniform redeal conditioned on the piece's identity, so every view stays consistent. A swapped capture is
-    // known to the opponent, whose pool and history hash follow the change as in redeal().
+    unsigned own_unseen_losses() const { return pools_[turn()][turn()].unknown; }
+
+    // Call on a root-belief sample. The simulated capturer knows all earlier
+    // captures of this color; this is the live inventory in THAT sample.
+    const std::array<uint8_t, 6>& live_mover_identities() const {
+        return pools_[1 - turn()][turn()].candidates;
+    }
+
+    // Uniformly reshuffle live pieces within each color, preserving both
+    // players' simulated histories, including private capture identities.
     template<class Rng>
-    void assign_dark(int square, std::uint8_t kind, Rng& rng) {
-        using namespace game_detail;
-        const int mover = turn();
-        if (!hidden(square) || side(position().board()[square].color) != mover) {
+    Game reshuffle_live(Rng& rng) const {
+        Game world = *this;
+        for (const auto& starts : game_detail::starts) {
+            std::array<int16_t, 15> squares;
+            unsigned n = 0;
+            for (auto square : starts) {
+                if (hidden(square)) squares[n++] = square;
+            }
+            for (unsigned i = n; i > 1; --i) {
+                std::swap(world.identities_[squares[i - 1]], world.identities_[squares[rng.below(i)]]);
+            }
+        }
+        return world;
+    }
+
+    // Exact record seen by the next player after a root move taking a face-down enemy.
+    // Do not consult the identity at the destination: this observer cannot see it.
+    game_detail::Event victim_blind_event(int16_t action) const {
+        const auto from = static_cast<uint8_t>(action / 90);
+        const auto to = static_cast<uint8_t>(action % 90);
+        return {from, to, static_cast<uint8_t>(turn()), hidden(from) ? identities_[from] : uint8_t{0},
+                game_detail::unknown_capture, uint8_t{1}};
+    }
+
+    // The mover knows all enemy pieces it captured, so this pool contains exactly the enemy darks on the board.
+    const std::array<std::uint8_t, 6>& opponent_hidden_identities() const {
+        return pools_[turn()][1 - turn()].candidates;
+    }
+
+    template<class Rng>
+    void assign_dark(int square, std::uint8_t kind, Rng& rng, bool fixed_past = false) {
+        if (!hidden(square) || game_detail::side(position().board()[square].color) != turn()) {
             throw std::invalid_argument("assign_dark needs one of the mover's hidden pieces");
         }
+        condition_dark(square, turn(), kind, rng, fixed_past);
+    }
+
+    template<class Rng>
+    void assign_dark_target(int square, std::uint8_t kind, Rng& rng) {
+        const int opponent = 1 - turn();
+        if (!hidden(square) || game_detail::side(position().board()[square].color) != opponent) {
+            throw std::invalid_argument("assign_dark_target needs an opponent's hidden piece");
+        }
+        condition_dark(square, opponent, kind, rng);
+    }
+
+private:
+    // A uniform swap among eligible holders gives a uniform redeal conditional on this identity.
+    // Captured pieces can be eligible only for the mover's own color; the capturer knows their identities.
+    template<class Rng>
+    void condition_dark(int square, int owner, std::uint8_t kind, Rng& rng, bool fixed_past = false) {
+        using namespace game_detail;
         if (kind < 1 || kind > 6) throw std::invalid_argument("assign_dark identity must be in [1, 6]");
         const auto current = identities_[square];
         if (current == kind) return;
-        std::array<int, 30> holders;  // board squares, or 90 + index of a captured piece
+        std::array<int, 15> holders;  // board squares, or 90 + index of a captured piece
         std::uint32_t count = 0;
-        for (const int other : starts[mover]) {
+        for (const int other : starts[owner]) {
             if (other != square && hidden(other) && identities_[other] == kind) holders[count++] = other;
         }
-        for (int index = 0; index < captured_count_[mover]; ++index) {
-            if (identities_[captured_dark_[mover][index].square] == kind) holders[count++] = 90 + index;
+        if (owner == turn() && !fixed_past) {
+            for (int index = 0; index < captured_count_[owner]; ++index) {
+                if (identities_[captured_dark_[owner][index].square] == kind) holders[count++] = 90 + index;
+            }
         }
         if (!count) throw std::logic_error("no hidden piece holds the assigned identity");
         const int holder = holders[count > 1 ? rng.below(count) : 0U];
         if (holder < 90) {
             identities_[holder] = current;
         } else {
-            const auto capture = captured_dark_[mover][holder - 90];
+            const auto capture = captured_dark_[owner][holder - 90];
             identities_[capture.square] = current;
-            auto& theirs = pools_[1 - mover][mover];
+            auto& theirs = pools_[1 - owner][owner];
             ++theirs.candidates[kind - 1];
             --theirs.candidates[current - 1];
-            history_hash_[1 - mover] += (static_cast<std::uint64_t>(current) - kind)
+            history_hash_[1 - owner] += (static_cast<std::uint64_t>(current) - kind)
                 * capture_multiplier * event_weight(ply() - capture.ply);
         }
         identities_[square] = kind;
     }
 
+public:
     template<class Rng>
     Game redeal(Rng& rng) const {
         using namespace game_detail;

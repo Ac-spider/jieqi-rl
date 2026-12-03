@@ -90,7 +90,11 @@ extern "C" {
 
 // Version 2 completes unvisited actions in the policy target with v_mix instead of the raw network value.
 // Version 3 adds js_config.stratified_reveals and js_game_assign_dark.
-uint32_t js_abi_version() { return 3; }
+// Version 4 adds js_config.stratified_captures.
+// Version 5 adds the private-history pairing and capture-revisit flags.
+// Version 6 adds js_config.tree_keys, js_config.fpu_reduction and js_config.value_offset.
+// Version 7 adds js_config.reveal_expectation.
+uint32_t js_abi_version() { return 7; }
 
 int js_game_create(const char* setup, js_game** output, char* error, size_t error_size) {
     return guarded(error, error_size, [&] {
@@ -182,7 +186,10 @@ int js_engine_create(const js_config* config, uint64_t seed, js_engine** output,
                                 config->full_fraction, config->temperature, config->c_visit, config->c_scale,
                                 config->gumbel_scale, config->c_puct, config->adaptive_margin,
                                 config->tactical != 0, config->selfplay != 0,
-                                config->stratified_reveals != 0}, seed);
+                                config->stratified_reveals != 0, config->stratified_captures != 0,
+                                config->capture_revisits_only != 0, config->paired_private_histories != 0,
+                                config->tree_keys, config->fpu_reduction, config->value_offset, false,
+                                config->reveal_expectation}, seed);
     });
 }
 
@@ -193,6 +200,16 @@ int js_engine_add_game(js_engine* engine, const char* setup, uint64_t setup_seed
     return guarded(error, error_size, [&] {
         require(engine, setup, game_id);
         *game_id = engine->engine.add_game(selfplay::Game(std::string_view(setup, JS_BOARD)), setup_seed);
+    });
+}
+
+int js_engine_add_game_from(js_engine* engine, const js_game* game, uint64_t setup_seed,
+                            const int16_t* prefix, size_t count, uint32_t extra_plies,
+                            uint8_t full_plies, uint64_t* game_id, char* error, size_t error_size) {
+    return guarded(error, error_size, [&] {
+        require(engine, game, game_id);
+        if (count) require(prefix);
+        *game_id = engine->engine.add_game_from(game->game, setup_seed, {prefix, count}, extra_plies, full_plies);
     });
 }
 

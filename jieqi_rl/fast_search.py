@@ -15,8 +15,8 @@ import sys
 import numpy as np
 
 from .az_search import RootBudget, SearchResult
+from .encoded_observation import ACTIONS, GLOBAL_FEATURES, HISTORY_LENGTH, SQUARES, EncodedObservation
 from .game import EVENT_BYTES, Game, Setup
-from .model import ACTIONS, GLOBAL_FEATURES, HISTORY_LENGTH, SQUARES, EncodedObservation
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +43,26 @@ class SearchConfig:
     # rather than one independent draw per world, so few reveals per candidate no longer decide its Q by luck.
     # Off by default so arenas and benchmarks keep the plain search unless they ask; self-play turns it on.
     stratified_reveals: bool = False
+    # Balance the identities of enemy dark victims over each group of root worlds.
+    stratified_captures: bool = False
+    # Request the revisit-only sampler (takes precedence over stratified_captures).
+    capture_revisits_only: bool = False
+    paired_private_histories: bool = False
+    # Tree keys: 0 keys every node by its mover's own view (the original search); 1 keys the opponent's nodes
+    # by the public history; 2 keys every node by its mover's view with private captures from before the root
+    # masked. 1 and 2 let worlds that differ only in which of the mover's hidden pieces the opponent took share
+    # one opponent node instead of opening a fresh node per world.
+    tree_keys: int = 0
+    # Interior PUCT first-play urgency: negative keeps 0 for unvisited moves (the original search); otherwise an
+    # unvisited move scores the node's network value minus fpu_reduction * sqrt(visited prior mass).
+    fpu_reduction: float = -1.0
+    # Added to every network value from its mover's side before it enters the tree (clamped to [-1, 1]). A value
+    # head pessimistic for the side to move by b makes odd-ply leaves look better than even ones by 2b; an
+    # offset of b cancels that. 0 keeps the network's values.
+    value_offset: float = 0.0
+    # Reveal expectation: the first visit of a flip 1..N plies below the root evaluates every identity the piece
+    # can have and backs up their probability-weighted mean (a chance layer); 0 keeps one sampled identity.
+    reveal_expectation: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,7 +169,10 @@ _MAX_LEGAL = 16 * 17
 _ONGOING = 2
 # ABI 2 completes unvisited actions in the search policy with v_mix; ABI 1 used the raw network value.
 # ABI 3 adds stratified reveals for root moves of hidden pieces (SearchConfig.stratified_reveals).
-_ABI_VERSION = 3
+# ABI 4 adds stratified_captures to the native config.
+# ABI 5 adds paired_private_histories and capture_revisits_only.
+# ABI 6 adds tree_keys, fpu_reduction and value_offset; ABI 7 adds reveal_expectation.
+_ABI_VERSION = 7
 POLICY_TARGET_VERSION = 2
 
 
@@ -178,7 +201,9 @@ class _Config(ct.Structure):
         ("max_plies", _INT32), ("batch_size", _INT32), ("full_fraction", ct.c_double),
         ("temperature", ct.c_double), ("c_visit", ct.c_double), ("c_scale", ct.c_double),
         ("gumbel_scale", ct.c_double), ("c_puct", ct.c_double), ("adaptive_margin", ct.c_double),
-        ("tactical", _UINT8), ("selfplay", _UINT8), ("stratified_reveals", _UINT8),
+        ("tactical", _UINT8), ("selfplay", _UINT8), ("stratified_reveals", _UINT8), ("stratified_captures", _UINT8),
+        ("paired_private_histories", _UINT8), ("capture_revisits_only", _UINT8), ("tree_keys", _UINT8),
+        ("fpu_reduction", ct.c_double), ("value_offset", ct.c_double), ("reveal_expectation", _UINT8),
     ]
 
 
@@ -258,6 +283,8 @@ def _load_library(path: Path) -> ct.CDLL:
         "engine_stream_respond": [*signatures["engine_respond"], _INT32],
         "engine_stream_pop_position": [_PTR, pointer(_INT32)],
     }
+    if hasattr(lib, "js_engine_add_game_from"):  # optional: libraries before Go-Exploit lack it
+        signatures["engine_add_game_from"] = [_PTR, _PTR, _UINT64, _PTR, _SIZE, _UINT32, _UINT8, pointer(_UINT64)]
     # The streaming ABI extends version 1. Nonstreaming callers can still use an older library.
     signatures.update({name: args for name, args in streaming_signatures.items() if hasattr(lib, f"js_{name}")})
     for name, args in signatures.items():
@@ -479,6 +506,9 @@ class FastEngine(_Handle):
             _integer(config.batch_size, 1, _MAX_INT32, "batch_size"), config.full_fraction,
             config.temperature, config.c_visit, config.c_scale, config.gumbel_scale, config.c_puct,
             config.adaptive_margin, bool(config.tactical), bool(selfplay), bool(config.stratified_reveals),
+            bool(config.stratified_captures), bool(config.paired_private_histories), bool(config.capture_revisits_only),
+            _integer(config.tree_keys, 0, 2, "tree_keys"), float(config.fpu_reduction), float(config.value_offset),
+            _integer(config.reveal_expectation, 0, 64, "reveal_expectation"),
         )
         if request_capacity is None:
             width = max(min(full.simulations, full.candidates), min(fast.simulations, fast.candidates))
@@ -514,6 +544,30 @@ class FastEngine(_Handle):
             raise ValueError("Provide a seed label for an explicit unseeded setup")
         game_id = _UINT64()
         self._call("add_game", self._open(), setup.truth_string().encode("ascii"), _seed(seed), ct.byref(game_id))
+        return game_id.value
+
+    def add_game_from(self, game: FastGame, seed: int, actions: Sequence[int], *, extra_plies: int = 0,
+                      full_plies: int = 0) -> int:
+        """Continue a self-play game from a copy of ``game``, reached from deal ``seed`` by ``actions``.
+
+        The finished record keeps ``actions`` as its first moves, so it replays from the seed. Only the
+        positions searched from this point on are emitted (Go-Exploit start states and game forks).
+        ``extra_plies`` > 0 ends the game, recorded as capped, after that many moves (a side branch, whose value
+        target is then its own search value); the first ``full_plies`` moves from here get a full search.
+        """
+        if not self._selfplay:
+            raise RuntimeError("add_game_from requires a self-play engine")
+        if not hasattr(self._lib, "js_engine_add_game_from"):
+            raise RuntimeError("The self-play library lacks add_game_from. Run python scripts/build_selfplay.py.")
+        if game._lib is not self._lib:
+            raise ValueError("The game and engine must use the same native library")
+        self._check_slot()
+        prefix = np.ascontiguousarray(actions, dtype=np.int16)
+        game_id = _UINT64()
+        self._call("add_game_from", self._open(), game._open(), _seed(seed),
+                   prefix.ctypes.data if len(prefix) else None, len(prefix),
+                   _integer(extra_plies, 0, 2**32 - 1, "extra_plies"), _integer(full_plies, 0, 255, "full_plies"),
+                   ct.byref(game_id))
         return game_id.value
 
     def add_search(

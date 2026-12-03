@@ -51,7 +51,13 @@ class NetworkPlayer:
     """Direct policy (argmax), sampled policy, or Gumbel search with the outcome head."""
 
     def __init__(self, model: PolicyValueNet, device: torch.device, mode: str, simulations: int,
-                 candidates: int, seed: int, c_scale: float = 0.5) -> None:
+                 candidates: int, seed: int, c_scale: float = 0.5, *, stratified_reveals: bool = False,
+                 stratified_captures: bool = False, capture_revisits_only: bool = False, paired_private_histories: bool = False,
+                 tree_keys: int = 0, fpu_reduction: float = -1.0, value_offset: float = 0.0,
+                 reveal_expectation: int = 0, c_puct: float = 1.5) -> None:
+        if mode != "fast" and (stratified_reveals or stratified_captures or capture_revisits_only or paired_private_histories
+                                 or tree_keys or fpu_reduction >= 0 or value_offset or reveal_expectation):
+            raise ValueError("stratified search requires native fast mode")
         self.model, self.device, self.mode = model, device, mode
         self.rng = random.Random(seed)
         self.search = None
@@ -60,7 +66,11 @@ class NetworkPlayer:
             from .fast_search import SearchConfig, _library_path, _load_library
             from .selfplay import encoded_search_predictions
             _load_library(_library_path())  # load once here, not concurrently from the search threads
-            self.fast = (SearchConfig(simulations=simulations, candidates=candidates, gumbel_scale=0.0, c_scale=c_scale),
+            self.fast = (SearchConfig(simulations=simulations, candidates=candidates, gumbel_scale=0.0, c_scale=c_scale,
+                                      stratified_reveals=stratified_reveals, stratified_captures=stratified_captures,
+                                      capture_revisits_only=capture_revisits_only, paired_private_histories=paired_private_histories,
+                                      tree_keys=tree_keys, fpu_reduction=fpu_reduction, value_offset=value_offset,
+                                      reveal_expectation=reveal_expectation, c_puct=c_puct),
                          lambda batch: encoded_search_predictions(self.model, batch, self.device), None)
         if mode == "gumbel":
             from .az_search import PUCTSearch
@@ -118,7 +128,11 @@ class NetworkPlayer:
 def run(args) -> dict:
     device = torch.device(args.device)
     player = NetworkPlayer(load_model(args.checkpoint, device, bf16_search=True), device, args.mode, args.simulations,
-                           args.candidates, args.seed, args.c_scale)
+                           args.candidates, args.seed, args.c_scale, stratified_reveals=args.stratified_reveals,
+                           stratified_captures=args.stratified_captures, capture_revisits_only=args.capture_revisits_only,
+                           paired_private_histories=args.paired_private_histories,
+                           tree_keys=args.tree_keys, fpu_reduction=args.fpu_reduction,
+                           value_offset=args.value_offset)
     rng = random.Random(args.seed)
     deals = [rng.getrandbits(63) for _ in range(args.pairs)]
     schedule = [(deal, color) for deal in deals for color in (0, 1)]
@@ -172,7 +186,11 @@ def run(args) -> dict:
             engine.close()
         for match in active:
             match.game.close()
-    return summarize(finished, args, time.monotonic() - started)
+    report = summarize(finished, args, time.monotonic() - started)
+    report.update(tree_keys=args.tree_keys, fpu_reduction=args.fpu_reduction, value_offset=args.value_offset,
+                  paired_private_histories=args.paired_private_histories, capture_revisits_only=args.capture_revisits_only, stratified_reveals=args.stratified_reveals, stratified_captures=args.stratified_captures,
+                  candidates=args.candidates, c_scale=args.c_scale, seed=args.seed)
+    return report
 
 
 def summarize(finished: list[Match], args, seconds: float) -> dict:
@@ -211,6 +229,13 @@ def parse_args(argv=None):
     parser.add_argument("--c-scale", type=float, default=0.5)
     parser.add_argument("--simulations", type=int, default=32)
     parser.add_argument("--candidates", type=int, default=8)
+    parser.add_argument("--stratified-reveals", action="store_true")
+    parser.add_argument("--stratified-captures", action="store_true")
+    parser.add_argument("--capture-revisits-only", action="store_true")
+    parser.add_argument("--paired-private-histories", action="store_true")
+    parser.add_argument("--tree-keys", type=int, choices=(0, 1, 2), default=0)
+    parser.add_argument("--fpu-reduction", type=float, default=-1.0)
+    parser.add_argument("--value-offset", type=float, default=0.0)
     parser.add_argument("--jqe-binary", required=True)
     parser.add_argument("--jqe-net", required=True)
     parser.add_argument("--nodes", type=int, default=5000)

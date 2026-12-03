@@ -30,6 +30,11 @@ from .selfplay import _load_checkpoint, encoded_search_predictions
 SEARCHED = ("policy", "visits", "action_q", "root_value", "checkpoint_step", "actor_id")
 
 
+def _setup_from_truth(truth: str):
+    from .selfplay import setup_from_truth
+    return setup_from_truth(truth)
+
+
 def _drain(engine: FastEngine, model, device, pending: dict[int, int], results: dict[int, object]) -> None:
     """Finish every queued search; ``pending`` maps engine IDs to shard rows."""
     while batch := engine.request():
@@ -54,7 +59,8 @@ def reanalyse(arrays: dict[str, np.ndarray], model, device, full: SearchConfig, 
         for game_index in np.unique(arrays["game"]):
             game_rows = order[arrays["game"][order] == game_index]
             moves = arrays["game_actions"][offsets[game_index]:offsets[game_index + 1]]
-            game = FastGame(int(arrays["game_seed"][game_index]))
+            setup = arrays["game_setup"][game_index] if "game_setup" in arrays else b""
+            game = FastGame(_setup_from_truth(setup.decode("ascii")) if len(setup) else int(arrays["game_seed"][game_index]))
             try:
                 ply = 0
                 for row in game_rows:
@@ -117,9 +123,15 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--batch-size", type=int, default=512)
     parser.add_argument("--capacity", type=int, default=1024, help="concurrent searches per engine")
     parser.add_argument("--stratified-reveals", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--stratified-captures", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--capture-revisits-only", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--shards", type=int, help="stop after this many shards")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--paired-private-histories", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--tree-keys", type=int, choices=(0, 1, 2), default=0)
+    parser.add_argument("--fpu-reduction", type=float, default=-1.0)
+    parser.add_argument("--value-offset", type=float, default=0.0)
     args = parser.parse_args(argv)
     if max(args.simulations, args.fast_simulations) >= 65536:
         parser.error("shards store root visits as uint16")
@@ -127,10 +139,14 @@ def main(argv: list[str] | None = None) -> None:
     _load_library(_library_path())
     full = SearchConfig(simulations=args.simulations, candidates=args.candidates, c_scale=args.c_scale,
                         gumbel_scale=args.gumbel_scale, batch_size=args.batch_size,
-                        stratified_reveals=args.stratified_reveals)
+                        stratified_reveals=args.stratified_reveals, stratified_captures=args.stratified_captures,
+                        capture_revisits_only=args.capture_revisits_only, paired_private_histories=args.paired_private_histories,
+                        tree_keys=args.tree_keys, fpu_reduction=args.fpu_reduction, value_offset=args.value_offset)
     fast = SearchConfig(simulations=args.fast_simulations, candidates=args.fast_candidates, c_scale=args.c_scale,
                         gumbel_scale=args.gumbel_scale, batch_size=args.batch_size,
-                        stratified_reveals=args.stratified_reveals)
+                        stratified_reveals=args.stratified_reveals, stratified_captures=args.stratified_captures,
+                        capture_revisits_only=args.capture_revisits_only, paired_private_histories=args.paired_private_histories,
+                        tree_keys=args.tree_keys, fpu_reduction=args.fpu_reduction, value_offset=args.value_offset)
     out = args.replay / f"worker-ra{args.worker:03d}"
     out.mkdir(parents=True, exist_ok=True)
     done_path = out / "sources.txt"
@@ -180,7 +196,9 @@ def main(argv: list[str] | None = None) -> None:
             reanalysis=dict(simulations=args.simulations, candidates=args.candidates,
                             fast_simulations=args.fast_simulations, fast_candidates=args.fast_candidates,
                             c_scale=args.c_scale, gumbel_scale=args.gumbel_scale,
-                            stratified_reveals=args.stratified_reveals))))
+                            stratified_reveals=args.stratified_reveals, stratified_captures=args.stratified_captures,
+                        capture_revisits_only=args.capture_revisits_only, paired_private_histories=args.paired_private_histories,
+                        tree_keys=args.tree_keys, fpu_reduction=args.fpu_reduction, value_offset=args.value_offset))))
         path = out / f"shard-{shard:06d}.npz"
         temporary = path.with_name(path.name + ".partial")
         with temporary.open("wb") as handle:

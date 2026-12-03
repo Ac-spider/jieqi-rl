@@ -817,3 +817,88 @@ def test_worker_writes_a_replayable_cpu_shard(tmp_path):
                 replay.step(int(action))
             assert arrays["game_capped"][game_id] == (replay.outcome is None)
             assert arrays["game_outcome"][game_id] == (replay.outcome or 0)
+
+
+def _position_with_unseen_losses(seed: int, losses: int = 2) -> FastGame:
+    """Random play until the mover has lost at least `losses` face-down pieces without seeing them."""
+    rng = Random(seed)
+    native = FastGame(seed)
+    while native.outcome is None:
+        row = native.encode()
+        unseen = round(float(row.global_features[7]) * 15)
+        kinds = int(np.count_nonzero(row.global_features[:6]))
+        if unseen >= losses and kinds >= 2 and native.ply >= 8:
+            return native
+        native.step(int(rng.choice(row.legal_actions.tolist())))
+    native.close()
+    raise AssertionError("no position with unseen losses in this game")
+
+
+def _search_depths(config: SearchConfig) -> tuple[Counter, object]:
+    """Plies below the root of every row a search sends to the network, and its result."""
+    native = _position_with_unseen_losses(20261128)
+    root_ply = native.ply
+    depths = Counter()
+
+    def evaluator(rows):
+        width = max(len(row.legal_actions) for row in rows)
+        logits = np.zeros((len(rows), width), np.float32)
+        values = np.zeros(len(rows), np.float32)
+        for index, row in enumerate(rows):
+            depths[round(float(row.global_features[19]) * 128) - root_ply] += 1
+            values[index] = 0.1 * np.tanh(row.global_features[6] - row.global_features[14])
+        return logits, values
+
+    try:
+        result = FastSearch(evaluator, config, seed=77).evaluate(native)
+    finally:
+        native.close()
+    depths.pop(0)  # the root row
+    return depths, result
+
+
+_MERGE = SearchConfig(simulations=96, candidates=8, gumbel_scale=0)
+
+
+def test_merged_tree_keys_reach_past_the_opponent_after_unseen_losses():
+    share = {}
+    for keys in (0, 1, 2):
+        depths, result = _search_depths(replace(_MERGE, tree_keys=keys))
+        assert result.simulations == 96
+        share[keys] = depths[1] / sum(depths.values())
+        if keys:  # with a flat prior the next ply is mostly a fresh opponent reply, one ply further down
+            assert sum(count for depth, count in depths.items() if depth >= 2) > 0.6 * sum(depths.values())
+    # Each redealt world gives the opponent a different private past, so the original keys open a fresh
+    # opponent node below the root move in almost every simulation.
+    assert share[1] < 0.3 and share[2] < 0.3
+    assert share[0] > 3 * max(share[1], share[2])
+
+
+def test_defaults_keep_the_original_search_and_bad_settings_are_rejected():
+    default_depths, default = _search_depths(_MERGE)
+    explicit_depths, explicit = _search_depths(replace(_MERGE, tree_keys=0, fpu_reduction=-1.0))
+    assert default_depths == explicit_depths
+    assert default.selected_action == explicit.selected_action
+    assert np.array_equal(default.visits, explicit.visits)
+    with pytest.raises(ValueError):
+        FastEngine(SearchConfig(tree_keys=3), seed=0, selfplay=False)
+    with pytest.raises((ValueError, RuntimeError)):
+        FastEngine(SearchConfig(fpu_reduction=float("nan")), seed=0, selfplay=False)
+
+
+def test_first_play_urgency_changes_only_interior_choices():
+    plain_depths, plain = _search_depths(replace(_MERGE, tree_keys=1))
+    fpu_depths, fpu = _search_depths(replace(_MERGE, tree_keys=1, fpu_reduction=0.2))
+    assert plain.simulations == fpu.simulations == 96
+    assert sum(plain_depths.values()) == sum(fpu_depths.values())
+    assert plain_depths != fpu_depths
+
+
+def test_value_offset_shifts_network_values_and_is_bounded():
+    _, plain = _search_depths(replace(_MERGE, tree_keys=1))
+    _, zero = _search_depths(replace(_MERGE, tree_keys=1, value_offset=0.0))
+    _, shifted = _search_depths(replace(_MERGE, tree_keys=1, value_offset=0.05))
+    assert np.array_equal(plain.visits, zero.visits) and plain.value == zero.value
+    assert shifted.value != plain.value
+    with pytest.raises((ValueError, RuntimeError)):
+        FastEngine(SearchConfig(value_offset=0.75), seed=0, selfplay=False)

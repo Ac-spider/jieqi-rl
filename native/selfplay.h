@@ -52,6 +52,13 @@ typedef struct js_config {
     double full_fraction, temperature, c_visit, c_scale, gumbel_scale, c_puct, adaptive_margin;
     uint8_t tactical, selfplay;
     uint8_t stratified_reveals; /* stratify identities revealed by root moves of hidden pieces */
+    uint8_t stratified_captures; /* balance private identities of enemy dark victims within root rounds */
+    uint8_t paired_private_histories; /* reuse a hypothetical past for two blocked worlds */
+    uint8_t capture_revisits_only; /* balance samples only after the opponent child has been seen; takes precedence */
+    uint8_t tree_keys; /* 0 mover views, 1 public opponent nodes, 2 views with pre-root private captures masked */
+    double fpu_reduction; /* interior first-play urgency: negative keeps 0, else node value minus this * sqrt(mass) */
+    double value_offset; /* added to every network value from its mover's side; cancels a side-to-move bias */
+    uint8_t reveal_expectation; /* flips 1..N plies below the root: first visit backs up the mean over identities */
 } js_config;
 
 typedef struct js_position {
@@ -95,6 +102,12 @@ JS_API int js_engine_create(const js_config* config, uint64_t seed, js_engine** 
 JS_API void js_engine_destroy(js_engine* engine);
 JS_API int js_engine_add_game(js_engine* engine, const char* setup, uint64_t setup_seed,
                               uint64_t* game_id, char* error, size_t error_size);
+/* Continue a self-play game from a copy of `game`, reached from the setup of setup_seed by the
+   `count` moves in `prefix` (kept in the finished record). Go-Exploit start states and forks.
+   extra_plies > 0 stops the game as capped after that many moves; the first full_plies moves get a full search. */
+JS_API int js_engine_add_game_from(js_engine* engine, const js_game* game, uint64_t setup_seed,
+                                   const int16_t* prefix, size_t count, uint32_t extra_plies,
+                                   uint8_t full_plies, uint64_t* game_id, char* error, size_t error_size);
 /* Copies the source game. A null budget uses the configured full budget.
    Optional per-legal-action noise and trace allow repeatable diagnostics. */
 JS_API int js_engine_add_search(js_engine* engine, const js_game* game, const js_budget* budget,

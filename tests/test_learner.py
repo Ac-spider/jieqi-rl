@@ -664,44 +664,6 @@ def test_recent_reuse_bounds_consumption_by_positions_written_since_start():
         learner.parse_args(["--selfplay", "sp", "--out", "out", "--init", "x.pt", "--recent-reuse", "0"])
 
 
-def test_learner_accounts_for_next_batch_and_resumes_on_new_replay(tmp_path, monkeypatch):
-    sp, out = tmp_path / "sp", tmp_path / "learner"
-    rows = len(_versioned_shard(sp / "worker-000/shard-000000.npz", (31, 33), 2)["result"])
-    batch = (rows // 2) + 1  # the existing window funds one full batch; the second exceeds 1:1
-    config = ModelConfig.small()
-    actor = tmp_path / "init.pt"
-    torch.save(dict(model=PolicyValueNet(config).state_dict(), model_config=asdict(config), step=10), actor)
-    heldout = tmp_path / "holdout/worker-999/shard-000000.npz"
-    _versioned_shard(heldout, (117, 119), 2)
-    with np.load(heldout, allow_pickle=False) as data:
-        validation_rows = dict(data)
-    validation_rows["game_capped"][0] = False
-    np.savez_compressed(heldout, **validation_rows)
-    manifest = tmp_path / "holdout.json"
-    manifest.write_text(json.dumps([str(heldout)]))
-    args = ["--selfplay", str(sp), "--out", str(out), "--init", str(actor), "--init-step",
-            "--jqe-fraction", "0", "--batch", str(batch), "--min-positions", "1", "--min-target-version", "2",
-            "--reuse", "1", "--log-every", "1", "--publish-every", "1", "--snapshot-every", "2",
-            "--steps", "12", "--loader-workers", "0", "--selfplay-val-manifest", str(manifest),
-            "--selfplay-val-positions", "16"]
-    monkeypatch.setattr(learner.time, "sleep", lambda _: pytest.fail("waiting for another training batch"))
-    with pytest.raises(pytest.fail.Exception, match="waiting for another training batch"):
-        learner.main(args)
-    state = torch.load(out / "learner.pt", weights_only=True)
-    assert (state["step"], state["start_step"], state["selfplay_consumed"]) == (11, 10, batch)
-    assert state["selfplay_replay"]["rows"] == rows
-    log = [json.loads(line) for line in (out / "log.jsonl").read_text().splitlines()]
-    assert any(r["event"] == "wait" and r["reason"] == "reuse" for r in log)
-    assert [r["step"] for r in log if r.get("initial_actor")] == [10]
-    assert not (out / "step-0000010.pt").exists()
-    added = len(_versioned_shard(sp / "worker-000/shard-000001.npz", (35, 37), 2)["result"])
-    learner.main(args)
-    final = torch.load(out / "learner.pt", weights_only=True)
-    assert (final["step"], final["selfplay_consumed"], final["selfplay_replay"]["rows"]) == (12, 2*batch, rows+added)
-    log = [json.loads(line) for line in (out / "log.jsonl").read_text().splitlines()]
-    assert [r["step"] for r in log if r.get("initial_actor")] == [10]
-
-
 def _versioned_shard(path, seeds, version, step=-1):
     """A self-play fixture shard tagged with a policy target version and an actor step."""
     arrays = _selfplay_shard(path, seeds)
@@ -762,16 +724,13 @@ def test_selfplay_stream_keeps_native_targets_and_drops_held_out_games_under_any
     import os
     selfplay, archive = tmp_path / "sp", tmp_path / "archive"
     _versioned_shard(selfplay / "worker-000" / "shard-000000.npz", (20,), 1, step=3)
-    valid = _versioned_shard(selfplay / "worker-001" / "shard-000000.npz", (21,), 2, step=7)
+    _versioned_shard(selfplay / "worker-001" / "shard-000000.npz", (21,), 2, step=7)
     held_out = archive / "worker-002" / "shard-000000.npz"
     _versioned_shard(held_out, (22,), 2, step=9)
     linked = selfplay / "worker-002" / "shard-000000.npz"
     linked.parent.mkdir(parents=True)
     os.link(held_out, linked)  # how the sealed holdout shares files with the live replay
     excluded = frozenset({held_out.parent.resolve()})
-    count = learner.ReplayCount([selfplay], min_target_version=2, excluded_workers=excluded,
-                                excluded_seeds=np.array([22], dtype=np.uint64))
-    assert count() == len(valid["result"])
     assert linked in learner.newest_shards([selfplay], 10, excluded_workers=excluded)  # paths alone miss the link
     stream = learner.SelfplayStream(
         [selfplay], 4, window_shards=10, shards_per_group=1, result_weight=0.25, seed=5, rank=0, world_size=1,

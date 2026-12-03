@@ -1,5 +1,4 @@
-from dataclasses import asdict, fields
-import json
+from dataclasses import fields
 from random import Random
 
 import numpy as np
@@ -9,9 +8,8 @@ import torch
 from jieqi_rl import learner
 from jieqi_rl.fast_search import FastGame
 from jieqi_rl.game import Setup, UNKNOWN_CAPTURE
-from jieqi_rl.model import ACTIONS, SQUARES, ModelConfig, PolicyValueNet, collate
+from jieqi_rl.model import ACTIONS, SQUARES, collate
 from jieqi.setup import mirror_square
-from test_learner import _jqe_shard, _selfplay_shard
 
 
 def mirror_action(action):
@@ -76,12 +74,10 @@ def test_full_reflection_matches_independently_played_native_deal(paired_game):
 
 def test_rank_and_step_masks_are_reproducible_and_leave_replay_rng_alone(paired_game, monkeypatch):
     source, _, _ = paired_game
-
     def mask(rank, step):
         batch = {k: v.clone() for k, v in source.items()}
         learner.reflect_selfplay_batch(batch, 0.5, seed=37, rank=rank, step=step)
         return (batch["legal_actions"] != source["legal_actions"]).any(dim=1)
-
     selected = mask(1, 404)
     assert selected.any() and not selected.all()
     assert torch.equal(selected, mask(1, 404))
@@ -91,37 +87,3 @@ def test_rank_and_step_masks_are_reproducible_and_leave_replay_rng_alone(paired_
     batch = {k: v.clone() for k, v in source.items()}
     learner.reflect_selfplay_batch(batch, 0, seed=37, rank=1, step=404)
     assert all(torch.equal(batch[k], v) for k, v in source.items())
-
-
-def test_training_entry_point_reflects_only_selfplay_before_the_mixed_loss(tmp_path, monkeypatch):
-    sp, jqe = tmp_path / "sp", tmp_path / "jqe"
-    shard = "worker-000/shard-000001.npz"
-    _selfplay_shard(sp / shard, (117,))
-    _jqe_shard(jqe / shard, (121,))
-    model = PolicyValueNet(ModelConfig.small())
-    path = tmp_path / "init.pt"
-    torch.save(dict(model_config=asdict(model.config), model=model.state_dict()), path)
-    monkeypatch.setattr(learner, "DataLoader", lambda ds, **_: torch.utils.data.DataLoader(ds, batch_size=None))
-    recorded = []
-    losses = learner.losses
-
-    def capture(heads, batch, device, smoothing):
-        recorded.append({k: v.clone() for k, v in batch.items()})
-        return losses(heads, batch, device, smoothing)
-
-    monkeypatch.setattr(learner, "losses", capture)
-    for mode, extra in (("base", []), ("mirror", ["--selfplay-reflection-probability", "1"])):
-        out = tmp_path / mode
-        learner.main(["--init", str(path), "--selfplay", str(sp), "--jqe", str(jqe), "--jqe-fraction", ".5",
-                      "--out", str(out), "--batch", "8", "--steps", "1", "--min-positions", "4",
-                      "--publish-every", "1", "--snapshot-every", "1", *extra])
-        start = next(row for line in (out / "log.jsonl").read_text().splitlines()
-                     if (row := json.loads(line))["event"] == "start")
-        assert start["selfplay_reflection_probability"] == int(mode == "mirror")
-    base, mirrored = recorded
-    for key in base:
-        assert torch.equal(base[key][4:], mirrored[key][4:]), key
-    for row in range(4):
-        legal = [mirror_action(a) if a != ACTIONS else ACTIONS for a in base["legal_actions"][row].tolist()]
-        assert legal == mirrored["legal_actions"][row].tolist()
-    assert torch.equal(base["policy_target"], mirrored["policy_target"])

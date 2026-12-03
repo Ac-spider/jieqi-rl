@@ -229,6 +229,45 @@ def auxiliary_targets(arrays: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
                 plies_left=np.where(arrays["capped"], -1, lengths[game] - ply).astype(np.int16))
 
 
+THREAT_HORIZON = 8  # plies: a piece counts as threatened when it is captured within this many moves
+
+
+def threat_targets(arrays: dict[str, np.ndarray], horizon: int = THREAT_HORIZON) -> dict[str, np.ndarray]:
+    """Per position, over absolute squares (bit-packed, 12 bytes each): ``threat_mask`` marks the occupied
+    squares and ``threat_hit`` those whose piece is captured by either side within ``horizon`` plies of the
+    game actually played (the tactical consequence the value head keeps missing; a per-square target, as
+    KataGo's ownership). Moves are followed from the stored actions, so a piece that moves and is then taken
+    still counts. Positions near a game's end see fewer plies; games cut by the ply cap count as played."""
+    rows = len(arrays["ply"])
+    if "game_actions" not in arrays or not rows:
+        empty = np.zeros((rows, 12), np.uint8)
+        return dict(threat_hit=empty, threat_mask=empty.copy())
+    black = arrays["black_to_move"].astype(bool)
+    occupied_relative = arrays["board"] != 0
+    # Boards are stored in mover-relative square order; _FLIPPED is an involution between the two orders.
+    occupied = np.where(black[:, None], occupied_relative[:, _FLIPPED], occupied_relative)
+    occupant = np.where(occupied, np.arange(90, dtype=np.int16)[None, :], np.int16(-1))
+    hit = np.zeros((rows, 91), bool)  # column 90 absorbs "no victim"
+    game = arrays["game"].astype(np.int64)
+    ply = arrays["ply"].astype(np.int64)
+    starts = arrays["game_action_offsets"][:-1].astype(np.int64)[game]
+    lengths = np.diff(arrays["game_action_offsets"]).astype(np.int64)[game]
+    actions = arrays["game_actions"].astype(np.int64)
+    index = np.arange(rows)
+    for step in range(horizon):
+        live = ply + step < lengths
+        if not live.any():
+            break
+        action = actions[np.where(live, starts + ply + step, 0)]
+        origin, destination = action // 90, action % 90
+        victim = np.where(live, occupant[index, destination], -1)
+        hit[index, np.where(victim >= 0, victim, 90)] = True
+        mover = occupant[index, origin]
+        occupant[index[live], destination[live]] = mover[live]
+        occupant[index[live], origin[live]] = -1
+    return dict(threat_hit=np.packbits(hit[:, :90] & occupied, axis=1), threat_mask=np.packbits(occupied, axis=1))
+
+
 def load_selfplay(path: Path, value_targets: ValueTargets | None = None) -> dict[str, np.ndarray]:
     with np.load(path, allow_pickle=False) as data:
         arrays = {key: data[key] for key in data.files}
@@ -249,6 +288,7 @@ def load_selfplay(path: Path, value_targets: ValueTargets | None = None) -> dict
     # The deal seed names a game wherever its shard is stored; hand-built shards may lack it.
     arrays["seed"] = arrays["game_seed"][arrays["game"]] if "game_seed" in arrays else np.zeros(rows, np.uint64)
     arrays.update(auxiliary_targets(arrays))
+    arrays.update(threat_targets(arrays))
     if value_targets is not None:
         arrays["value_target_wdl"] = build_selfplay_value_targets(arrays, value_targets)
     return arrays
@@ -264,8 +304,9 @@ def concat_selfplay(parts: list[dict[str, np.ndarray]]) -> dict[str, np.ndarray]
         joined[name] = np.concatenate([part[name] for part in parts])
         joined[f"{name}_offsets"] = np.concatenate(offsets)
     joined["policy"] = np.concatenate([part["policy"] for part in parts])
-    if "value_target_wdl" in parts[0]:
-        joined["value_target_wdl"] = np.concatenate([part["value_target_wdl"] for part in parts])
+    for key in ("value_target_wdl", "threat_hit", "threat_mask"):
+        if key in parts[0]:
+            joined[key] = np.concatenate([part[key] for part in parts])
     return joined
 
 
@@ -304,6 +345,9 @@ def selfplay_batch(arrays: dict[str, np.ndarray], rows: np.ndarray, result_weigh
     batch["checkpoint_step"] = torch.from_numpy(arrays["checkpoint_step"][rows].astype(np.int64))
     batch["target_version"] = torch.from_numpy(arrays["target_version"][rows].astype(np.int64))
     batch["searched_action"] = torch.from_numpy(arrays["searched"][rows].astype(np.int64))
+    if "threat_hit" in arrays:
+        for key in ("threat_hit", "threat_mask"):
+            batch[key] = torch.from_numpy(np.unpackbits(arrays[key][rows], axis=1, count=90).astype(np.float32))
     return batch
 
 
@@ -786,6 +830,14 @@ def grafted_groups(model: PolicyValueNet, weight_decay: float,
     return groups
 
 
+def threat_loss(logits: torch.Tensor, batch, device) -> torch.Tensor:
+    """Binary cross-entropy of the per-square capture logits, averaged over occupied squares."""
+    target = batch["threat_hit"].to(device, non_blocking=True)
+    mask = batch["threat_mask"].to(device, non_blocking=True)
+    loss = torch.nn.functional.binary_cross_entropy_with_logits(logits.float(), target, reduction="none")
+    return (loss * mask).sum() / mask.sum().clamp_min(1.0)
+
+
 def auxiliary_losses(opponent_logits: torch.Tensor, moves_left: torch.Tensor, batch, device):
     """Mean opponent-reply cross-entropy and moves-left Huber loss over the rows that have each target."""
     action = batch["opponent_action"].to(device, non_blocking=True)
@@ -902,12 +954,17 @@ def train(args) -> None:
         if state is not None:
             raise ValueError("the learner state has no auxiliary heads")
         config = replace(config, auxiliary=True)  # training-only heads; the policy and value outputs are unchanged
+    if args.threat_weight and not config.threat:
+        if state is not None:
+            raise ValueError("the learner state has no threat head")
+        config = replace(config, threat=True)  # training-only head, as the auxiliary heads
     model = PolicyValueNet(config)
     load_policy_state(model, source["model"])
     model.to(device).train()
     optimizer = torch.optim.AdamW(
         grafted_groups(model, args.weight_decay, [(model.attention_bias, args.attention_bias_lr_scale),
-                                                  (model.auxiliary, args.auxiliary_lr_scale)]),
+                                                  (model.auxiliary, args.auxiliary_lr_scale),
+                                                  (model.threat, args.auxiliary_lr_scale)]),
         lr=args.lr, betas=(0.9, 0.98), fused=device.type == "cuda")
     step = consumed = 0
     replay_state = recent_base = None  # (generated, consumed) when the run first counted rows, for --recent-reuse
@@ -1139,7 +1196,7 @@ def train(args) -> None:
             group["lr"] = rate * group.get("lr_scale", 1.0)
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
             heads = network(distill.model_input(batch, device), packed_policy=True, include_outcome=True,
-                            include_auxiliary=config.auxiliary)
+                            include_auxiliary=config.auxiliary, include_threat=config.threat)
         teacher = reference_outcome(reference, parts[0], device) if reference is not None else None
         loss, outcome, extra = weighted_loss(
             heads[:3], batch, device, args.label_smoothing, args.outcome_weight, args.shaped_weight,
@@ -1152,9 +1209,13 @@ def train(args) -> None:
             extra["policy_vmix_matched"] = vmix_matched
         if config.auxiliary:
             # Heads loaded from a checkpoint stay in the graph even at zero weight, so every rank uses every parameter.
-            opponent, moves_left = auxiliary_losses(*heads[3:], batch, device)
+            opponent, moves_left = auxiliary_losses(*heads[3:5], batch, device)
             loss = loss + args.opponent_policy_weight * opponent + args.moves_left_weight * moves_left
             extra.update(opponent_policy=opponent.detach(), moves_left=moves_left.detach())
+        if config.threat:
+            threat = threat_loss(heads[-1], batch, device)
+            loss = loss + args.threat_weight * threat
+            extra.update(threat=threat.detach())
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_norm)
@@ -1260,6 +1321,8 @@ def parse_args(argv=None):
                         help="loss weight of the opponent's next move (KataGo uses .15); grafts the auxiliary heads")
     parser.add_argument("--moves-left-weight", type=float, default=0.0,
                         help="loss weight of the plies-left Huber loss; grafts the auxiliary heads")
+    parser.add_argument("--threat-weight", type=float, default=0.0,
+                        help="loss weight of the per-square capture head (captured within 8 plies); grafts the head")
     parser.add_argument("--auxiliary-lr-scale", type=float, default=1.0,
                         help="learning-rate multiplier for the auxiliary heads")
     parser.add_argument("--selfplay-val-manifest", type=Path,
@@ -1279,6 +1342,9 @@ def parse_args(argv=None):
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     if args.batch % world_size or not 0 <= args.jqe_fraction <= 1 or (args.jqe_fraction and not args.jqe):
         parser.error("the batch must split across ranks; a jqe fraction needs --jqe directories")
+    if not (math.isfinite(args.threat_weight) and args.threat_weight >= 0) or (
+            args.threat_weight and (args.jqe_fraction or args.selfplay_reflection_probability)):
+        parser.error("--threat-weight must be nonnegative and needs self-play only rows without reflection")
     try:
         draw_fractions = (json.loads(args.root_draw_fractions.read_text(encoding="utf-8"))
                           if args.root_draw_fractions is not None else None)

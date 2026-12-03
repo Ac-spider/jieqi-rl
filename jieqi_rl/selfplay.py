@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import argparse
 from collections import OrderedDict, deque
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
 import hashlib
@@ -25,15 +25,14 @@ import numpy as np
 import torch
 
 from .fast_search import (
-    POLICY_TARGET_VERSION, EncodedBatch, FastEngine, FinishedGame, PlayedPosition, SearchConfig, _MAX_LEGAL,
+    POLICY_TARGET_VERSION, EncodedBatch, FastEngine, FastGame, FinishedGame, PlayedPosition, SearchConfig, _MAX_LEGAL,
 )
-from .game import EVENT_BYTES
+from .game import EVENT_BYTES, Setup
 from .jqe_data import _offsets
 from .model import (
     ACTIONS, GLOBAL_FEATURES, HISTORY_LENGTH, SQUARES, ModelConfig, ModelInput, PolicyValueNet,
     expected_outcome, load_policy_state,
 )
-from .search_graphs import GraphAdmission, GraphStats
 
 FORMAT = "selfplay-1"
 _HISTORY_COLUMNS = np.arange(HISTORY_LENGTH)
@@ -148,7 +147,7 @@ class _BatchEvaluator:
     def __init__(
         self, device: torch.device | str, max_batch_rows: int, compile_model: bool = False, *,
         cuda_graphs: bool = False, graph_row_multiple: int = 16, graph_legal_multiple: int = 8, graph_cache_size: int = 2,
-        pipeline: bool = False, graph_log_stats: bool = False,
+        pipeline: bool = False,
     ):
         self.device = torch.device(device)
         self.max_batch_rows = max_batch_rows
@@ -161,9 +160,9 @@ class _BatchEvaluator:
         self.cuda_graphs = cuda_graphs
         self.graph_row_multiple = graph_row_multiple
         self.graph_legal_multiple = graph_legal_multiple
+        self.graph_cache_size = graph_cache_size
         self.captures: OrderedDict[tuple[int, int], _CapturedForward] = OrderedDict()
-        self.graph_admission = GraphAdmission(graph_cache_size)
-        self.graph_stats = GraphStats() if cuda_graphs and graph_log_stats else None
+        self.warmups: OrderedDict[tuple[int, int], int] = OrderedDict()
         self.graph_model: PolicyValueNet | None = None
         self.buffers = [
             _StagingBuffers(max_batch_rows, self.cuda, self.device if pipeline else None)
@@ -190,20 +189,21 @@ class _BatchEvaluator:
 
     def clear_graphs(self) -> None:
         self.captures.clear()
-        self.graph_admission.clear()
+        self.warmups.clear()
         self.graph_model = None
 
     def _capture_or_forward(
         self, model: PolicyValueNet, inputs: tuple[torch.Tensor, ...], shape: tuple[int, int],
     ) -> tuple[torch.Tensor, _CapturedForward | None]:
-        admit, victim = self.graph_admission.admit(shape, self.captures)
-        if not admit:
+        warmups = self.warmups.pop(shape, 0)
+        if warmups < 2:
+            self.warmups[shape] = warmups + 1
+            if len(self.warmups) > 32:
+                self.warmups.popitem(last=False)
             return self._forward(model, inputs), None
-        if victim is not None:
-            del self.captures[victim]
-            if self.graph_stats is not None:
-                self.graph_stats.graph_evictions += 1
-        started = time.perf_counter() if self.graph_stats is not None else 0.0
+        if len(self.captures) == self.graph_cache_size:
+            self.captures.popitem(last=False)
+            self.warmups.clear()
         if self.copy_streams:
             # Both staging slots can feed this graph. Capture independent addresses.
             inputs = tuple(tensor.clone() for tensor in inputs)
@@ -214,9 +214,6 @@ class _BatchEvaluator:
             output = self._forward(model, inputs)
         captured = _CapturedForward(graph, inputs, output)
         self.captures[shape] = captured
-        if self.graph_stats is not None:
-            self.graph_stats.graph_captures += 1
-            self.graph_stats.graph_capture_ms += 1000 * (time.perf_counter() - started)
         graph.replay()
         return output, captured
 
@@ -234,13 +231,8 @@ class _BatchEvaluator:
             if model is not self.graph_model:
                 self.clear_graphs()
                 self.graph_model = model
-                if self.graph_stats is not None:
-                    self.graph_stats.graph_checkpoints += 1
         shape = rows, width
         captured = self.captures.get(shape)
-        if self.cuda_graphs:
-            self.graph_admission.record(shape)
-        hit = captured is not None
 
         slot = self.free_slots.popleft()
         buffers = self.buffers[slot]
@@ -292,16 +284,6 @@ class _BatchEvaluator:
                 output.copy_(packed, non_blocking=True)
                 if self.done:
                     self.done[slot].record(copy)
-        if self.graph_stats is not None:
-            stats = self.graph_stats
-            stats.graph_hits += hit
-            stats.graph_misses += not hit
-            stats.graph_input_rows += row_count
-            stats.graph_padding_rows += rows - row_count
-            batches = stats.graph_hits + stats.graph_misses
-            first_capture = captured is not None and not hit and stats.graph_captures == 1
-            if first_capture or batches % 1024 == 0:
-                stats.emit(self.device, len(self.captures))
         return _SubmittedBatch(slot, slices, row_count, output, model, inputs, packed, captured)
 
     def finish(self, submitted: _SubmittedBatch) -> list[tuple[np.ndarray, np.ndarray]]:
@@ -386,6 +368,9 @@ def _load_checkpoint(path: Path, device: torch.device, previous: _Checkpoint | N
 class _GameRecord:
     game: FinishedGame
     positions: list[PlayedPosition]
+    # Explicit initial deal (90-character truth string) when the game did not start from its seed's deal,
+    # e.g. a Go-Exploit start whose face-down pieces were reshuffled. Empty: replay from game.seed.
+    setup: str = ""
 
 
 class _WorkerState:
@@ -444,8 +429,6 @@ class _ServerStats:
     rows: int
     inference_seconds: float
     wait_seconds: float
-    requests: int
-    queue_seconds: float
 
 
 class _InferenceServer:
@@ -461,8 +444,6 @@ class _InferenceServer:
         self.labels = [self._label(checkpoint)]
         self.batches = self.rows = 0
         self.inference_seconds = self.wait_seconds = 0.0
-        self.requests = 0
-        self.queue_seconds = 0.0
 
     def offer_checkpoint(self, checkpoint: _Checkpoint) -> None:
         with self.state.condition:
@@ -488,8 +469,7 @@ class _InferenceServer:
         with self.state.condition:
             now = time.monotonic()
             wait = self.wait_seconds + sum(now - work.arrived for work in self.waiting)
-            return _ServerStats(now, self.batches, self.rows, self.inference_seconds, wait,
-                                self.requests, self.queue_seconds)
+            return _ServerStats(now, self.batches, self.rows, self.inference_seconds, wait)
 
     def evaluate(self, request: EncodedBatch) -> tuple[np.ndarray, np.ndarray, int] | None:
         with self.state.condition:
@@ -505,80 +485,48 @@ class _InferenceServer:
             return None if self.state.stop.is_set() else work.reply
 
     def _next_batch(
-        self, request_limit: int, *, in_flight: bool = False, ready: Callable[[], bool] | None = None,
+        self, request_limit: int, *, in_flight: bool = False,
     ) -> tuple[list[_InferenceRequest], int, _Checkpoint, int]:
         with self.state.condition:
             wait_seconds = self.args.batch_wait_ms / 1000
             deadline = time.monotonic() + wait_seconds if in_flight else math.inf
+            self.state.condition.wait_for(
+                lambda: self.state.stop.is_set() or self.pending, timeout=wait_seconds if in_flight else None,
+            )
             batch = []
             rows = 0
-            while not self.state.stop.is_set():
-                if self.pending:
-                    first = self.pending[0]
-                    if not batch:
-                        deadline = min(deadline, first.arrived + wait_seconds)
-                    count = len(first.batch)
-                    if rows + count > self.args.max_batch_rows:
-                        break
-                    batch.append(self.pending.popleft())
-                    rows += count
-                    if rows == self.args.max_batch_rows or len(batch) == request_limit:
-                        break
-                else:
-                    # While a batch is in flight there is no condition notification from
-                    # CUDA. Poll only during the bounded coalescing window so a completed
-                    # batch can release its lanes even if no more requests arrive.
-                    if ready is not None and ready():
-                        break
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    if ready is not None:
-                        remaining = min(remaining, 0.00025)
-                    self.state.condition.wait(None if math.isinf(remaining) else remaining)
+            if self.pending and not self.state.stop.is_set():
+                deadline = min(deadline, self.pending[0].arrived + wait_seconds)
+                while not self.state.stop.is_set():
+                    if self.pending:
+                        count = len(self.pending[0].batch)
+                        if rows + count > self.args.max_batch_rows:
+                            break
+                        batch.append(self.pending.popleft())
+                        rows += count
+                        if rows == self.args.max_batch_rows or len(batch) == request_limit:
+                            break
+                    else:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self.state.condition.wait(remaining)
             return batch, rows, self.checkpoint, len(self.labels) - 1
 
     def serve(self) -> None:
         pipeline = self.args.inference_pipeline
-        adaptive = self.args.adaptive_batching
         evaluator = _BatchEvaluator(
             self.device, self.args.max_batch_rows, self.args.compile, cuda_graphs=self.args.cuda_graphs,
             graph_row_multiple=self.args.graph_row_multiple, graph_cache_size=self.args.graph_cache_size,
-            graph_legal_multiple=self.args.graph_legal_multiple, graph_log_stats=self.args.cuda_graphs, pipeline=pipeline,
+            pipeline=pipeline,
         )
         # Reserve lanes for a second batch. With the same lane count this can reduce rows per batch.
         request_limit = (self.args.threads + 1) // 2 if pipeline else self.args.threads
         active = deque()
-
-        def complete() -> None:
-            submitted, batch, rows, tag, started = active.popleft()
-            replies = evaluator.finish(submitted)
-            duration = time.monotonic() - started
-            with self.state.condition:
-                self.batches += 1
-                self.rows += rows
-                self.inference_seconds += duration
-                self.requests += len(batch)
-                self.queue_seconds += sum(started - work.arrived for work in batch)
-                for work, (logits, values) in zip(batch, replies, strict=True):
-                    work.reply = logits, values, tag
-                self.state.condition.notify_all()
-
-        def ready() -> bool:
-            return not active or evaluator.ready(active[0][0])
-
         try:
             while not self.state.stop.is_set():
-                if not active or not ready():
-                    if adaptive:
-                        # Each lane has at most one request outstanding. Idle dispatch leaves
-                        # one lane able to feed the other slot; with a batch in flight, use all
-                        # lanes that could still contribute to the next batch.
-                        occupied = len(active[0][1]) if active else 1
-                        request_limit = self.args.threads - occupied
-                    batch, rows, checkpoint, tag = self._next_batch(
-                        request_limit, in_flight=bool(active), ready=ready if adaptive and active else None,
-                    )
+                if not active or not evaluator.ready(active[0][0]):
+                    batch, rows, checkpoint, tag = self._next_batch(request_limit, in_flight=bool(active))
                     if self.state.stop.is_set():
                         break
                     if batch:
@@ -587,8 +535,17 @@ class _InferenceServer:
                         active.append((submitted, batch, rows, tag, started))
                         if pipeline and len(active) == 1:
                             continue
-                if active:
-                    complete()
+                submitted, batch, rows, tag, started = active.popleft()
+                replies = evaluator.finish(submitted)
+                del submitted
+                duration = time.monotonic() - started
+                with self.state.condition:
+                    self.batches += 1
+                    self.rows += rows
+                    self.inference_seconds += duration
+                    for work, (logits, values) in zip(batch, replies, strict=True):
+                        work.reply = logits, values, tag
+                    self.state.condition.notify_all()
         except BaseException as error:
             self.state.close(error)
             raise
@@ -612,14 +569,261 @@ def _reload_checkpoints(
             checkpoint = loaded
 
 
+def setup_from_truth(truth: str) -> Setup:
+    from jieqi.setup import EXPLICIT
+    return Setup.from_record(dict(generator=EXPLICIT, seed=None, mirrored=False, board_truth=truth))
+
+
+def reshuffled_setup(base: Setup, public_board: str, rng: np.random.Generator) -> Setup:
+    """The deal ``base`` with the identities of the pieces still face down permuted within each colour.
+
+    A Jieqi piece stays on its starting point until its first move reveals it, so a face-down piece on the
+    board still sits where the deal put it. Permuting those identities (``X`` red, ``x`` black in the public
+    board) gives another deal under which the same moves are legal and every revealed or captured identity,
+    including the private knowledge of a capturer, is unchanged: the native ``reshuffle_live`` as a new deal.
+    """
+    board = list(base.board)
+    for mark in "Xx":
+        squares = [square for square, char in enumerate(public_board) if char == mark]
+        pieces = [board[square] for square in squares]
+        for square, index in zip(squares, rng.permutation(len(pieces))):
+            board[square] = pieces[index]
+    return Setup(tuple(board))
+
+
+_FLIPPED_SQUARES = np.array([(9 - square // 9) * 9 + square % 9 for square in range(90)], dtype=np.intp)
+_FIRST_DARK_CODE = 15  # model._board_codes: dark pieces take embedding IDs 15..26 (as learner.chance_moves)
+
+
+def chance_move(position: PlayedPosition) -> bool:
+    """The move played at ``position`` flips a dark piece or captures one (learner.chance_moves for one row)."""
+    action = int(position.selected_action)
+    origin, destination = action // 90, action % 90
+    if position.observation.black_to_move:  # boards are stored in mover-relative squares
+        origin, destination = _FLIPPED_SQUARES[origin], _FLIPPED_SQUARES[destination]
+    board = position.observation.board
+    return bool(board[origin] >= _FIRST_DARK_CODE or board[destination] >= _FIRST_DARK_CODE)
+
+
+def fork_surprise(position: PlayedPosition, by_ply: dict[int, PlayedPosition]) -> float:
+    """|V(t+2) - Q(t, played)| from the mover's view: how far the root value two plies later moved from the
+    searched Q of the move played (go_exploit_archive.py source D). 0 when either move is a reveal or a dark
+    capture (chance, not a misjudgment), when the next two plies are missing, or the Q is not stored."""
+    reply, later = by_ply.get(position.ply + 1), by_ply.get(position.ply + 2)
+    if reply is None or later is None or position.action_q is None or position.visits is None:
+        return 0.0
+    if chance_move(position) or chance_move(reply):
+        return 0.0
+    hit = np.flatnonzero(np.asarray(position.observation.legal_actions) == int(position.selected_action))
+    if not len(hit) or position.visits[hit[0]] <= 0:
+        return 0.0
+    q = float(position.action_q[hit[0]])
+    return abs(float(later.root_value) - q) if math.isfinite(q) else 0.0
+
+
+class _StartSampler:
+    """Choose how a lane's next game starts: a fresh deal, an archived start state, or a fork.
+
+    Go-Exploit (Trudeau and Bowling 2023): with probability ``--start-fraction`` a game continues from a state
+    drawn from ``--start-archive`` (JSON lines with ``seed`` and ``actions``). Fork: with probability
+    ``--fork-fraction`` a game continues one of this lane's recent games from a full-search position between
+    ``--fork-min-ply`` and ``--fork-max-ply``, after a move other than the one played there, drawn from that
+    position's search policy. Both keep the prefix in the record; only new positions are trained on.
+    """
+
+    def __init__(self, args: argparse.Namespace, rng: np.random.Generator, archive: "_StartArchive | None"):
+        self.args, self.rng, self.source = args, rng, archive
+        self.recent: deque[_GameRecord] = deque(maxlen=32)
+        self.counts = dict(fresh=0, archive=0, fork=0, side=0)
+        self.fork_stats = dict(forks=0, chosen=0.0, mean=0.0, ply=0.0)
+        self.side: deque[tuple[int, list[int], str, int]] = deque(maxlen=4096)
+        self.setups: dict[int, str] = {}  # game ID -> explicit deal of games not replayable from their seed
+
+    def remember(self, record: _GameRecord) -> None:
+        if self.args.fork_fraction > 0:
+            self.recent.append(record)
+        if self.args.side_fraction > 0:
+            # KataGo side branches (Wu 2019, appendix D): at a few positions try another move, search the
+            # position it leads to once (twice for a quarter of them) and keep that as a capped sample.
+            played = record.game.actions
+            for position in record.positions:
+                if position.full and position.ply < len(played) and self.rng.random() < self.args.side_fraction:
+                    alternative = self._alternative(position, int(played[position.ply]))
+                    if alternative is not None:
+                        extra = 2 if self.rng.random() < self.args.side_continue else 1
+                        self.side.append((int(record.game.seed), [*map(int, played[:position.ply]), alternative],
+                                          record.setup, extra))
+
+    def _alternative(self, position: PlayedPosition, played: int) -> int | None:
+        """A move other than ``played``, drawn from the position's search policy with KataGo's temperature mix
+        (70% temperature 1, 25% temperature 2, 5% uniform over the legal moves)."""
+        legal = np.asarray(position.observation.legal_actions)
+        u = self.rng.random()
+        weights = (np.ones(len(legal)) if u >= 0.95 else
+                   np.asarray(position.policy, dtype=np.float64) ** (1.0 if u < 0.70 else 0.5))
+        weights[legal == played] = 0.0
+        total = weights.sum()
+        if not np.isfinite(total) or total <= 1e-6:
+            return None
+        return int(self.rng.choice(legal, p=weights / total))
+
+    def _start(self, engine: FastEngine, seed: int, actions: list[int], setup: str = "",
+               reshuffle: bool = False, extra_plies: int = 0) -> int | None:
+        base = setup_from_truth(setup) if setup else Setup.from_seed(seed)
+        with FastGame._replay(base, actions) as game:
+            if game.outcome is not None:
+                return None
+            if reshuffle:
+                base = reshuffled_setup(base, game.public_board, self.rng)
+            else:
+                return self._add(engine, game, seed, actions, setup, extra_plies)
+        # A reshuffled deal is a different game: give it a fresh label and keep its deal for replays.
+        label = int(self.rng.integers(1, 2**63, dtype=np.uint64)) | (1 << 63)
+        with FastGame._replay(base, actions) as game:
+            return self._add(engine, game, label, actions, base.truth_string())
+
+    def _add(self, engine: FastEngine, game: FastGame, seed: int, actions: list[int], setup: str,
+             extra_plies: int = 0) -> int:
+        # Side branches search every position they make; other starts give their first moves a full search.
+        full = extra_plies if extra_plies > 0 else self.args.start_full_plies
+        game_id = engine.add_game_from(game, seed, actions, extra_plies=extra_plies, full_plies=full)
+        if setup:
+            self.setups[game_id] = setup
+        return game_id
+
+    def setup_of(self, game_id: int) -> str:
+        return self.setups.pop(game_id, "")
+
+    def _fork(self, engine: FastEngine) -> int | None:
+        record = self.recent[int(self.rng.integers(len(self.recent)))]
+        played = record.game.actions
+        args = self.args
+        choices = [p for p in record.positions
+                   if p.full and args.fork_min_ply <= p.ply <= args.fork_max_ply and p.ply < len(played)]
+        if not choices:
+            return None
+        if args.fork_priority == "surprise":
+            # Fork where the search misjudged (Prioritized Level Replay, Jiang et al. 2021, section 3: score
+            # levels by the magnitude of the TD error): weight each point by the luck-free two-ply TD error.
+            by_ply = {p.ply: p for p in record.positions}
+            weights = np.array([fork_surprise(p, by_ply) for p in choices]) + args.fork_floor
+            pick = int(self.rng.choice(len(choices), p=weights / weights.sum()))
+            position = choices[pick]
+            stats = self.fork_stats
+            stats["forks"] += 1
+            stats["chosen"] += weights[pick] - args.fork_floor
+            stats["mean"] += weights.mean() - args.fork_floor
+            stats["ply"] += position.ply
+            if stats["forks"] % 500 == 0:
+                n = stats["forks"]
+                print(json.dumps(dict(event="fork_stats", forks=n, chosen_surprise=round(stats["chosen"] / n, 4),
+                                      mean_surprise=round(stats["mean"] / n, 4), mean_ply=round(stats["ply"] / n, 1),
+                                      starts=self.counts)), flush=True)
+        else:
+            position = choices[int(self.rng.integers(len(choices)))]
+        alternative = None
+        if args.fork_alternative == "searched":
+            alternative = self._searched_alternative(position, int(played[position.ply]))
+        if alternative is None:
+            alternative = self._alternative(position, int(played[position.ply]))
+        if alternative is None:
+            return None
+        return self._start(engine, int(record.game.seed), [*map(int, played[:position.ply]), alternative],
+                           record.setup)
+
+    def _searched_alternative(self, position: PlayedPosition, played: int) -> int | None:
+        """Another move the root search visited, drawn from the search policy: the realistic alternatives rather
+        than the policy tail (KataGo's side-branch mix includes uniform moves, which mostly lose at once)."""
+        if position.visits is None:
+            return None
+        legal = np.asarray(position.observation.legal_actions)
+        weights = np.asarray(position.policy, dtype=np.float64) * (np.asarray(position.visits) > 0)
+        weights[legal == played] = 0.0
+        total = weights.sum()
+        if not np.isfinite(total) or total <= 1e-6:
+            return None
+        return int(self.rng.choice(legal, p=weights / total))
+
+    def add(self, engine: FastEngine, deal_rng: np.random.Generator) -> int:
+        args = self.args
+        game_id = None
+        while self.side and game_id is None:  # side branches are one or two searches; run them first
+            seed, actions, setup, extra = self.side.popleft()
+            game_id, kind = self._start(engine, seed, actions, setup, extra_plies=extra), "side"
+        if game_id is not None:
+            self.counts[kind] += 1
+            return game_id
+        u = self.rng.random()
+        archive = self.source.get() if self.source is not None else []
+        if archive and u < args.start_fraction:
+            seed, actions, setup = archive[int(self.rng.integers(len(archive)))]
+            game_id, kind = self._start(engine, seed, actions, setup, reshuffle=args.reshuffle_hidden), "archive"
+        elif self.recent and u < args.start_fraction + args.fork_fraction:
+            game_id, kind = self._fork(engine), "fork"
+        if game_id is None:
+            game_id, kind = engine.add_game(deal_rng.bit_generator.random_raw()), "fresh"
+        self.counts[kind] += 1
+        return game_id
+
+
+class _StartArchive:
+    """The Go-Exploit archive file, shared by the lanes and reread when its mtime changes (checked once a minute).
+    A rebuild is written atomically, so a lane sees either the old or the new list."""
+
+    def __init__(self, path: Path | None, check_seconds: float = 60.0):
+        self.path, self.check_seconds = path, check_seconds
+        self.states: list[tuple[int, list[int], str]] = []
+        self.mtime = None
+        self.checked = 0.0
+        self.lock = Condition()
+        if path is not None:
+            self.refresh(force=True)
+
+    def refresh(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if self.path is None or (not force and now - self.checked < self.check_seconds):
+            return
+        with self.lock:
+            self.checked = now
+            try:
+                mtime = self.path.stat().st_mtime_ns
+                if mtime != self.mtime:
+                    self.states, self.mtime = _load_start_archive(self.path), mtime
+                    print(json.dumps(dict(event="start_archive", states=len(self.states), path=str(self.path))),
+                          flush=True)
+            except (OSError, ValueError) as error:
+                if force:
+                    raise
+                print(json.dumps(dict(event="start_archive_error", error=str(error)[:200])), flush=True)
+
+    def get(self) -> list[tuple[int, list[int], str]]:
+        self.refresh()
+        return self.states
+
+
+def _load_start_archive(path: Path | None) -> list[tuple[int, list[int], str]]:
+    if path is None:
+        return []
+    archive = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            row = json.loads(line)
+            archive.append((int(row["seed"]), [int(a) for a in row["actions"]], row.get("setup", "")))
+    if not archive:
+        raise ValueError(f"{path} holds no start states")
+    return archive
+
+
 def _play_lane(
     seeds: np.random.SeedSequence,
     capacity: int,
     config: SearchConfig,
     server: _InferenceServer,
+    archive: "_StartArchive | None" = None,
 ) -> None:
-    deals, search = seeds.spawn(2)
+    deals, search, starts = seeds.spawn(3)
     deal_rng = np.random.default_rng(deals)
+    sampler = _StartSampler(server.args, np.random.default_rng(starts), archive)
     engine_seed = int(search.generate_state(1, dtype=np.uint64)[0])
     # The native wave can be sliced further if the server cap is below --batch-size.
     request_capacity = server.args.max_batch_rows if server.args.max_batch_rows < config.batch_size else None
@@ -630,7 +834,7 @@ def _play_lane(
         for _ in range(capacity):
             if state.stop.is_set():
                 return
-            pending[engine.add_game(deal_rng.bit_generator.random_raw())] = []
+            pending[sampler.add(engine, deal_rng)] = []
         while not state.stop.is_set():
             request = engine.request()
             positions, games = engine.harvest()
@@ -639,8 +843,10 @@ def _play_lane(
             if games:
                 records = []
                 for game in games:
-                    records.append(_GameRecord(game, pending.pop(game.game_id)))
-                    pending[engine.add_game(deal_rng.bit_generator.random_raw())] = []
+                    record = _GameRecord(game, pending.pop(game.game_id), sampler.setup_of(game.game_id))
+                    records.append(record)
+                    sampler.remember(record)
+                    pending[sampler.add(engine, deal_rng)] = []
                 state.publish(records)
             if len(request):
                 reply = server.evaluate(request)
@@ -671,6 +877,8 @@ def _write_shard(path: Path, games: list[_GameRecord], meta: dict) -> int:
         ], dtype=np.int8),
         game=np.array([index for index, _ in rows], dtype=np.int32),
         game_seed=np.array([record.game.seed for record in games], dtype=np.uint64),
+        # Explicit deals of games not replayable from game_seed (empty otherwise); see _GameRecord.setup.
+        game_setup=np.array([record.setup.encode("ascii") for record in games], dtype="S90"),
         game_actions=np.concatenate([record.game.actions for record in games], dtype=np.int16),
         game_action_offsets=_offsets([len(record.game.actions) for record in games]),
         game_outcome=np.array([record.game.outcome for record in games], dtype=np.int8),
@@ -704,7 +912,7 @@ def _write_shards(directory: Path, shard: int, args: argparse.Namespace, config:
     settings = dict(asdict(config), worker=args.worker, seed=args.seed, threads=args.threads,
                     games_per_engine=args.games_per_engine, games_per_shard=args.games_per_shard,
                     device=str(server.device), compile=args.compile, cuda_graphs=args.cuda_graphs,
-                    inference_pipeline=args.inference_pipeline, adaptive_batching=args.adaptive_batching)
+                    inference_pipeline=args.inference_pipeline)
     while stop_at is None or shard < stop_at:
         games = server.state.take(args.games_per_shard)
         if not games:
@@ -720,7 +928,6 @@ def _write_shards(directory: Path, shard: int, args: argparse.Namespace, config:
         current = server.stats()
         seconds = current.at - previous.at
         batches = current.batches - previous.batches
-        requests = current.requests - previous.requests
         outcomes = [record.game.outcome for record in games]
         print(json.dumps(dict(
             event="shard", worker=args.worker, shard=shard, **checkpoint,
@@ -729,9 +936,6 @@ def _write_shards(directory: Path, shard: int, args: argparse.Namespace, config:
             simulations_per_second=round(simulations / seconds, 3),
             mean_batch_rows=round((current.rows - previous.rows) / batches, 2) if batches else 0.0,
             batches_per_second=round(batches / seconds, 2),
-            mean_batch_requests=round(requests / batches, 2) if batches else 0.0,
-            mean_queue_ms=round(1000 * (current.queue_seconds - previous.queue_seconds) / requests, 2)
-            if requests else 0.0,
             mean_inference_ms=round(1000 * (current.inference_seconds - previous.inference_seconds) / batches, 2)
             if batches else 0.0,
             lane_wait_fraction=round((current.wait_seconds - previous.wait_seconds) / (args.threads * seconds), 4),
@@ -743,6 +947,10 @@ def _write_shards(directory: Path, shard: int, args: argparse.Namespace, config:
 
 
 def _run_worker(args: argparse.Namespace, config: SearchConfig) -> None:
+    # Load the native library once, before the lanes start: lanes loading it concurrently can get two CDLL
+    # objects, and add_game_from then rejects a game made through the other one (cluster, 2026-12-01).
+    from .fast_search import _library_path, _load_library
+    _load_library(_library_path())
     device = torch.device(args.device)
     if device.type == "cpu":
         # The server now owns all model forwards. Use the lane count for intra-op parallelism.
@@ -753,6 +961,7 @@ def _run_worker(args: argparse.Namespace, config: SearchConfig) -> None:
     completed = (int(path.stem[6:]) for path in directory.glob("shard-*.npz") if path.stem[6:].isdigit())
     shard = max(completed, default=-1) + 1
     state = _WorkerState(2 * args.games_per_shard)
+    archive = _StartArchive(args.start_archive)
     server = _InferenceServer(state, _load_checkpoint(path, device, None), device, args)
     # A new starting shard gives restarts a fresh stream. Each lane draws from its own
     # child stream so OS scheduling does not change which deals that lane receives.
@@ -762,7 +971,7 @@ def _run_worker(args: argparse.Namespace, config: SearchConfig) -> None:
         Thread(name="selfplay-reload", target=state.run,
                args=(_reload_checkpoints, path, device, server, args.reload_seconds)),
         *(Thread(name=f"selfplay-lane-{index}", target=state.run,
-                 args=(_play_lane, seeds, args.games_per_engine, config, server))
+                 args=(_play_lane, seeds, args.games_per_engine, config, server, archive))
           for index, seeds in enumerate(lane_seeds)),
     ]
     started = []
@@ -803,16 +1012,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reload-seconds", type=float, default=30, help="checkpoint polling interval")
     parser.add_argument("--max-batch-rows", type=int, default=4096, help="maximum merged inference batch rows")
     parser.add_argument("--batch-wait-ms", type=float, default=2, help="maximum batching delay from the first arrival")
-    parser.add_argument("--compile", action="store_true",
-                        help="compile inference (variable input shapes with the pipeline, bucketed otherwise)")
+    parser.add_argument("--compile", action="store_true", help="compile inference (variable input shapes with the pipeline, bucketed otherwise)")
     parser.add_argument("--cuda-graphs", action="store_true", help="capture frequently used CUDA inference shapes")
     parser.add_argument("--graph-row-multiple", type=int, default=16, help="CUDA graph row bucket granularity")
-    parser.add_argument("--graph-legal-multiple", type=int, default=8, help="CUDA graph legal-action bucket granularity")
     parser.add_argument("--graph-cache-size", type=int, default=2, help="maximum cached CUDA graphs per worker")
     parser.add_argument("--inference-pipeline", action="store_true",
                         help="allow two CUDA batches in flight, with at most half the lanes per batch (rounded up)")
-    parser.add_argument("--adaptive-batching", action="store_true",
-                        help="coalesce requests while CUDA is busy using all available lanes; requires the pipeline")
+    parser.add_argument("--start-archive", type=Path, help="Go-Exploit start states: JSON lines with seed and actions")
+    parser.add_argument("--start-fraction", type=float, default=0.0, help="share of games started from the archive")
+    parser.add_argument("--reshuffle-hidden", action=argparse.BooleanOptionalAction, default=True,
+                        help="permute the face-down identities of each archived start within each colour")
+    parser.add_argument("--fork-fraction", type=float, default=0.0,
+                        help="share of games forked from a recent game of the lane at a different move")
+    parser.add_argument("--side-fraction", type=float, default=0.0,
+                        help="share of full-search positions that spawn a KataGo side branch (KataGo: 0.025)")
+    parser.add_argument("--side-continue", type=float, default=0.25,
+                        help="share of side branches searched for one more move")
+    parser.add_argument("--fork-priority", choices=("uniform", "surprise"), default="uniform",
+                        help="surprise: fork points drawn in proportion to the luck-free two-ply TD error "
+                             "|V(t+2) - Q(t, played)| plus --fork-floor (fork where the search misjudged)")
+    parser.add_argument("--fork-floor", type=float, default=0.02)
+    parser.add_argument("--fork-alternative", choices=("policy", "searched"), default="policy",
+                        help="searched: the other move comes from the search policy over the visited root moves")
+    parser.add_argument("--fork-min-ply", type=int, default=10)
+    parser.add_argument("--fork-max-ply", type=int, default=90)
+    parser.add_argument("--start-full-plies", type=int, default=0,
+                        help="archive starts and forks: the first N moves get a full search (the start position is "
+                             "the one worth a policy target; fast searches train no policy)")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--c-visit", type=float, default=defaults.c_visit)
@@ -827,21 +1053,32 @@ def main(argv: list[str] | None = None) -> int:
     # On for self-play; SearchConfig leaves it off so evaluations keep the plain search unless asked.
     parser.add_argument("--stratified-reveals", action=argparse.BooleanOptionalAction, default=True,
                         help="stratify identities revealed by root moves of hidden pieces across worlds")
+    parser.add_argument("--stratified-captures", action=argparse.BooleanOptionalAction,
+                        default=defaults.stratified_captures, help="balance dark capture identities within root rounds")
+    parser.add_argument("--capture-revisits-only", action=argparse.BooleanOptionalAction, default=False,
+                        help="stratify dark victims on repeat visits to the opponent child only")
+    parser.add_argument("--paired-private-histories", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--tree-keys", type=int, choices=(0, 1, 2), default=defaults.tree_keys,
+                        help="0 mover views (original), 1 public opponent nodes, 2 root-relative views")
+    parser.add_argument("--fpu-reduction", type=float, default=defaults.fpu_reduction,
+                        help="interior first-play urgency; negative keeps 0 for unvisited moves")
+    parser.add_argument("--value-offset", type=float, default=defaults.value_offset,
+                        help="added to every network value from its mover's side inside the search")
+    parser.add_argument("--reveal-expectation", type=int, default=defaults.reveal_expectation,
+                        help="flips 1..N plies below the root: first visit backs up the mean over identities")
     args = parser.parse_args(argv)
     if min(args.threads, args.games_per_engine, args.games_per_shard) < 1:
         parser.error("threads, games per engine and games per shard must be positive")
     if min(args.batch_size, args.max_batch_rows) < 1:
         parser.error("batch size and max batch rows must be positive")
-    if min(args.graph_row_multiple, args.graph_legal_multiple, args.graph_cache_size) < 1:
-        parser.error("graph row multiple, legal-action multiple and cache size must be positive")
+    if min(args.graph_row_multiple, args.graph_cache_size) < 1:
+        parser.error("graph row multiple and cache size must be positive")
     if (args.cuda_graphs or args.inference_pipeline) and torch.device(args.device).type != "cuda":
         parser.error("CUDA graphs and the inference pipeline require a CUDA device")
     if args.compile and args.cuda_graphs:
         parser.error("--compile cannot be combined with explicit --cuda-graphs")
     if args.inference_pipeline and args.threads < 2:
         parser.error("--inference-pipeline requires at least two lanes")
-    if args.adaptive_batching and not args.inference_pipeline:
-        parser.error("--adaptive-batching requires --inference-pipeline")
     if not math.isfinite(args.reload_seconds) or args.reload_seconds <= 0:
         parser.error("reload seconds must be finite and positive")
     if not math.isfinite(args.batch_wait_ms) or args.batch_wait_ms < 0:

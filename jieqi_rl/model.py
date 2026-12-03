@@ -10,12 +10,9 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from .encoded_observation import ACTIONS, GLOBAL_FEATURES, HISTORY_LENGTH, SQUARES, EncodedObservation
 from .game import EVENT_BYTES, KIND_CODES as PIECE_IDS, Observation, dark_role, pack_event
 
-SQUARES = 90
-ACTIONS = SQUARES * SQUARES
-HISTORY_LENGTH = 64
-GLOBAL_FEATURES = 20
 # Change the ranks only, keeping the file naming consistent in both colors.
 FLIPPED_SQUARES = tuple((9 - square // 9) * 9 + square % 9 for square in range(SQUARES))
 
@@ -61,6 +58,9 @@ class ModelConfig:
     attention_bias: int = 0
     # Auxiliary training heads (opponent's reply, plies left); they do not change the policy or value outputs.
     auxiliary: bool = False
+    # Training-only tactical head: for every occupied square, will that piece be captured within the next few
+    # plies (a per-square target, as KataGo's ownership). It does not change the policy or value outputs.
+    threat: bool = False
 
     @classmethod
     def small(cls) -> ModelConfig:
@@ -77,14 +77,14 @@ class ModelConfig:
 
     def __post_init__(self) -> None:
         if any(getattr(self, field.name) <= 0 for field in fields(self)
-               if field.name not in {"action_q_width", "critic_aux", "attention_bias", "auxiliary"}):
+               if field.name not in {"action_q_width", "critic_aux", "attention_bias", "auxiliary", "threat"}):
             raise ValueError("Model dimensions and layer counts must be positive")
         if type(self.action_q_width) is not int or self.action_q_width < 0:
             raise ValueError("Action Q width must be a nonnegative integer")
         if type(self.attention_bias) is not int or self.attention_bias < 0:
             raise ValueError("Attention bias width must be a nonnegative integer")
-        if type(self.auxiliary) is not bool:
-            raise ValueError("Auxiliary heads must be enabled with a boolean")
+        if type(self.auxiliary) is not bool or type(self.threat) is not bool:
+            raise ValueError("Auxiliary and threat heads must be enabled with a boolean")
         if type(self.critic_aux) is not bool:
             raise ValueError("Critic auxiliaries must be enabled with a boolean")
         if self.width % self.heads or self.history_width % self.history_heads:
@@ -105,17 +105,6 @@ class ModelInput:
 
     def index_select(self, indices: Tensor) -> ModelInput:
         return ModelInput(*(getattr(self, field.name).index_select(0, indices) for field in fields(self)))
-
-
-@dataclass(frozen=True, slots=True)
-class EncodedObservation:
-    """One position in compact mover-relative arrays, encoded once and reused by every PPO epoch."""
-
-    board: np.ndarray  # (90,) uint8 embedding IDs
-    global_features: np.ndarray  # (GLOBAL_FEATURES,) float32
-    history: np.ndarray  # (events <= HISTORY_LENGTH, EVENT_BYTES) uint8, oldest first
-    black_to_move: bool
-    legal_actions: np.ndarray  # (moves,) int16 absolute action IDs
 
 
 def _encode_board(observation: Observation) -> np.ndarray:
@@ -391,6 +380,8 @@ class PolicyValueNet(nn.Module):
         self.attention_bias = (GeometricAttentionBias(config.width, config.heads, config.layers, config.attention_bias)
                                if config.attention_bias else None)
         self.auxiliary = AuxiliaryHeads(config.width, config.action_width) if config.auxiliary else None
+        self.threat = (nn.Sequential(nn.Linear(config.width, 128), nn.GELU(), nn.Linear(128, 1))
+                       if config.threat else None)
         squares = torch.arange(SQUARES)
         self.register_buffer("squares", squares, persistent=False)
         self.register_buffer("ranks", squares // 9, persistent=False)
@@ -455,7 +446,7 @@ class PolicyValueNet(nn.Module):
     def forward(
         self, batch: ModelInput, *, include_outcome: bool = False, packed_policy: bool = False,
         value_only: bool = False, include_action_q: bool = False, include_critic_aux: bool = False,
-        include_auxiliary: bool = False,
+        include_auxiliary: bool = False, include_threat: bool = False,
     ) -> Tensor | tuple[Tensor, ...]:
         """Score moves and values, appending elected auxiliary heads after core outputs."""
         if include_action_q and (self.action_q is None or value_only):
@@ -464,6 +455,8 @@ class PolicyValueNet(nn.Module):
             raise ValueError("Critic auxiliary heads are disabled")
         if include_auxiliary and (self.auxiliary is None or value_only):
             raise ValueError("Auxiliary heads require an enabled head and a policy forward")
+        if include_threat and (self.threat is None or value_only):
+            raise ValueError("The threat head requires an enabled head and a policy forward")
         board = self.piece_embedding(batch.board)
         board = board + self.rank_embedding(self.ranks) + self.file_embedding(self.files)
         history = self.history_encoder(batch.history, batch.history_valid)
@@ -497,10 +490,14 @@ class PolicyValueNet(nn.Module):
             outputs += (action_values,)
         if include_critic_aux:
             outputs += self.critic_aux(summary)
-        if include_auxiliary:
+        if include_auxiliary or include_threat:
             order = torch.where(batch.black_to_move[:, None], self.flipped_squares, self.squares)
             absolute_board = board.gather(1, order[:, :, None].expand(-1, -1, board.shape[-1]))
+        if include_auxiliary:
             outputs += self.auxiliary(absolute_board, summary)
+        if include_threat:
+            # One logit per absolute square: the piece standing there now is captured within the horizon.
+            outputs += (self.threat(absolute_board).float().squeeze(-1),)
         return outputs
 
 
@@ -510,7 +507,7 @@ def load_policy_state(model: PolicyValueNet, state: Mapping[str, Tensor]) -> boo
     supplied = set(state)
     missing = expected - supplied
     heads = {"outcome": model.outcome, "action_q": model.action_q, "critic_aux": model.critic_aux,
-             "attention_bias": model.attention_bias, "auxiliary": model.auxiliary}
+             "attention_bias": model.attention_bias, "auxiliary": model.auxiliary, "threat": model.threat}
     missing_heads = set()
     optional = set()
     for name, head in heads.items():
@@ -533,6 +530,10 @@ def load_policy_state(model: PolicyValueNet, state: Mapping[str, Tensor]) -> boo
         model.attention_bias.reset_parameters()  # zero bias: the grafted model matches its checkpoint
     if "auxiliary" in missing_heads:
         model.auxiliary.reset_parameters()
+    if "threat" in missing_heads:
+        for module in model.threat:
+            if hasattr(module, "reset_parameters"):
+                module.reset_parameters()
     return "outcome" not in missing_heads
 
 

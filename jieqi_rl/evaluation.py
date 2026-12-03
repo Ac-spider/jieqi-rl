@@ -215,6 +215,7 @@ class Settings:
     gumbel_candidates: int = 4
     mcts_live_worlds: bool = False
     mcts_tactical: bool = False
+    mcts_gumbel_c_scale: float = 0.1
 
     def __post_init__(self) -> None:
         if min(self.pairs, self.movetime_ms, self.max_plies, self.candidates, self.worlds) < 1:
@@ -227,6 +228,8 @@ class Settings:
             raise ValueError("Maximum MCTS simulations must be at least the base simulation budget")
         if not 0 <= self.mcts_adaptive_margin <= 2 or not math.isfinite(self.mcts_c_puct) or self.mcts_c_puct < 0:
             raise ValueError("Invalid MCTS margin or PUCT exploration constant")
+        if not math.isfinite(self.mcts_gumbel_c_scale) or self.mcts_gumbel_c_scale < 0:
+            raise ValueError("Gumbel Q scale must be finite and nonnegative")
 
 
 class Competitor:
@@ -316,7 +319,8 @@ class Competitor:
                 max_simulations=settings.mcts_max_simulations if self.kind == "gumbel" else None,
                 adaptive_margin=settings.mcts_adaptive_margin, prediction_cache_size=settings.mcts_cache_size,
                 c_puct=settings.mcts_c_puct, batch_size=settings.mcts_batch_size,
-                gumbel_candidates=settings.gumbel_candidates, gumbel_scale=0.0, rng=rng,
+                gumbel_candidates=settings.gumbel_candidates, gumbel_scale=0.0,
+                gumbel_c_scale=settings.mcts_gumbel_c_scale, rng=rng,
             )
 
             def best_action(obs, *, world_factory=None, tactical_factory=None):
@@ -521,6 +525,8 @@ def add_eval_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--mcts-batch-size", type=int, default=Settings.mcts_batch_size)
     parser.add_argument("--mcts-cache-size", type=int, default=Settings.mcts_cache_size)
     parser.add_argument("--mcts-c-puct", type=float, default=Settings.mcts_c_puct)
+    parser.add_argument("--mcts-gumbel-c-scale", type=float, default=Settings.mcts_gumbel_c_scale,
+                        help="scale of action Q in Gumbel root scores (default: %(default)s)")
     parser.add_argument("--gumbel-candidates", type=int, default=Settings.gumbel_candidates)
     parser.add_argument("--mcts-live-worlds", action="store_true", help="resample through the live public rules ledger")
     parser.add_argument("--mcts-tactical", action="store_true", help="include exact one-move tactical proofs from the referee")

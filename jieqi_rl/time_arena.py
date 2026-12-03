@@ -1,8 +1,9 @@
-"""Paired matches using native Gumbel search and a UCI engine with a fixed move time.
+"""Paired matches at equal real thinking time: our network with native Gumbel search against a UCI engine.
 
-Pass ``--simulations N`` to give our network the same calibrated budget on every move.
-Without that option a controller tracks the engine's moving-average time across concurrent games.
-We record actual wall times and native root visits. Every deal is played twice with colours swapped.
+The engine is told ``go movetime T``. Our search stops on a simulation count, not a clock, so each of our moves
+gets a simulation budget steered so that our moving-average move time equals the engine's measured one, shared by
+the games of this process, so it tracks this process's own concurrency (several games share one GPU). The real wall time of every move, both sides,
+is recorded, so the time match can be checked from the output. Every deal is played twice with colours swapped.
 Finished games are appended to ``--out`` as they end, and a rerun skips the games already there.
 """
 
@@ -21,12 +22,11 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .az_search import RootBudget, SearchResult
+from .az_search import RootBudget
 from .evaluation import EngineConfig, PlayerFault, UCIEngine
-from .fast_search import FastSearch, SearchConfig, _library_path, _load_library
+from .fast_search import FastEngine, FastGame, SearchConfig, _library_path, _load_library
 from .game import Game
 from .jqe_arena import load_model
-from .model import encode_batch
 from .selfplay import _BatchEvaluator, encoded_search_predictions
 
 
@@ -56,29 +56,15 @@ class Budget:
 
 
 @contextmanager
-def move_evaluator(model, device: torch.device, max_rows: int, *, cuda_graphs: bool, concurrency: int = 2):
+def move_evaluator(model, device: torch.device, max_rows: int, *, cuda_graphs: bool):
     """Reuse small CUDA graphs across the search waves of every timed game on this GPU."""
     if cuda_graphs and device.type == "cuda":
         # Warmup, capture and replay must share the inference thread and its CUDA library handles.
         # Keep the true row count for small matrix multiplications and share graphs across legal widths.
-        def make_evaluator():
-            return _BatchEvaluator(device, max_rows, cuda_graphs=True, graph_row_multiple=1,
-                                   graph_legal_multiple=64, graph_cache_size=16)
-
-        if concurrency == 1:
-            evaluator = None
-
-            def predict(request):
-                nonlocal evaluator
-                if evaluator is None:
-                    evaluator = make_evaluator()
-                return evaluator.evaluate(model, (request,))[0]
-
-            yield predict
-        else:
-            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="timed-inference") as worker:
-                evaluator = worker.submit(make_evaluator).result()
-                yield lambda request: worker.submit(evaluator.evaluate, model, (request,)).result()[0]
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="timed-inference") as worker:
+            evaluator = worker.submit(_BatchEvaluator, device, max_rows, cuda_graphs=True, graph_row_multiple=1,
+                                      graph_legal_multiple=64, graph_cache_size=16).result()
+            yield lambda request: worker.submit(evaluator.evaluate, model, (request,)).result()[0]
     else:
         lock = threading.Lock()
 
@@ -89,41 +75,11 @@ def move_evaluator(model, device: torch.device, max_rows: int, *, cuda_graphs: b
         yield eager
 
 
-def search_config(candidates: int, c_scale: float, max_plies: int = 600, settings: Path | None = None) -> SearchConfig:
-    extra = {} if settings is None else json.loads(Path(settings).read_text(encoding="utf-8"))
-    if not isinstance(extra, dict):
-        raise ValueError("search settings must be a JSON object")
-    return SearchConfig(simulations=candidates, candidates=candidates, gumbel_scale=0.0, max_simulations=None,
-                        c_scale=c_scale, max_plies=max_plies, **extra)
-
-
-def search_move(game: Game, evaluate, config: SearchConfig, simulations: int, seed: int) -> SearchResult:
-    budget = RootBudget(simulations, config.candidates, simulations)
-    return FastSearch(evaluate, config, seed=seed).evaluate(game, budget=budget)
-
-
-def outcome_recorder(model, device: torch.device):
-    lock = threading.Lock()
-
-    @torch.inference_mode()
-    def record(observations):
-        probabilities = []
-        with lock, torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-            for offset in range(0, len(observations), 64):
-                batch = encode_batch(observations[offset:offset + 64], device)
-                logits = model(batch, include_outcome=True, value_only=True)
-                probabilities.extend(logits.float().softmax(dim=-1).cpu().tolist())
-        return probabilities
-
-    return record
-
-
-def play(deal: int, our_color: int, args, evaluate, rate: Budget | None, config: SearchConfig,
-         engine_config: EngineConfig, record_outcomes=None) -> dict:
+def play(deal: int, our_color: int, args, evaluate, rate: Budget, config: SearchConfig,
+         engine_config: EngineConfig) -> dict:
     rng = random.Random(deal * 2 + our_color)
     our_seconds, their_seconds, simulations, actual_simulations = [], [], [], []
     fault = None
-    actions, observations, move_values = [], [], []
     engine = UCIEngine(engine_config, args.movetime_ms, args.grace_ms, 30.0)
     try:
         with Game(deal) as game:
@@ -132,20 +88,23 @@ def play(deal: int, our_color: int, args, evaluate, rate: Budget | None, config:
                 observation = game.observe()
                 started = time.monotonic()
                 if game.turn == our_color:
-                    budget = args.simulations if rate is None else rate.take()
-                    result = search_move(game, evaluate, config, budget, rng.getrandbits(63))
-                    action = result.selected_action
+                    budget = rate.take()
+                    mirror = FastGame.from_game(game)
+                    try:
+                        with FastEngine(config, capacity=1, seed=rng.getrandbits(63), selfplay=False) as search:
+                            search.add_search(mirror, budget=RootBudget(budget, args.candidates, None))
+                            while batch := search.request():
+                                logits, values = evaluate(batch)
+                                search.respond(logits, values)
+                            result = search.harvest_search().result
+                            action = result.selected_action
+                    finally:
+                        mirror.close()
                     elapsed = time.monotonic() - started
-                    if rate is not None:
-                        rate.update(elapsed)
+                    rate.update(elapsed)
                     our_seconds.append(elapsed)
                     simulations.append(budget)
                     actual_simulations.append(result.simulations)
-                    if record_outcomes is not None:
-                        observations.append(observation)
-                        action_q = getattr(result, "action_q", None)
-                        q = action_q[result.actions.index(action)] if action_q is not None else None
-                        move_values.append(dict(ply=plies, action=action, search_value=result.value, action_q=q))
                 else:
                     try:
                         action = engine.action(observation)
@@ -153,13 +112,10 @@ def play(deal: int, our_color: int, args, evaluate, rate: Budget | None, config:
                         fault = f"{error.kind}: {error}"
                         break
                     their_seconds.append(time.monotonic() - started)
-                    if rate is not None:
-                        rate.engine(their_seconds[-1])
+                    rate.engine(their_seconds[-1])
                 if action not in observation.legal_actions:
                     raise RuntimeError(f"illegal move {action} by {'us' if game.turn == our_color else 'engine'}")
                 game.step(action)
-                if record_outcomes is not None:
-                    actions.append(action)
                 plies += 1
             outcome = game.outcome
     finally:
@@ -169,19 +125,12 @@ def play(deal: int, our_color: int, args, evaluate, rate: Budget | None, config:
     else:
         sign = 1 if our_color == 0 else -1
         score = 0.5 if outcome is None else (1 + sign * outcome) / 2
-    row = dict(deal=deal, our_color=our_color, fixed_simulations=args.simulations,
-                score=score, plies=plies, capped=outcome is None and fault is None,
+    return dict(deal=deal, our_color=our_color, score=score, plies=plies, capped=outcome is None and fault is None,
                 fault=fault, our_ms=round(1000 * float(np.mean(our_seconds)), 1) if our_seconds else None,
                 our_ms_p95=round(1000 * float(np.percentile(our_seconds, 95)), 1) if our_seconds else None,
                 their_ms=round(1000 * float(np.mean(their_seconds)), 1) if their_seconds else None,
                 sims=round(float(np.mean(simulations)), 1) if simulations else None,
                 actual_sims=round(float(np.mean(actual_simulations)), 1) if actual_simulations else None)
-    if record_outcomes is not None:
-        # Evaluate saved mover observations outside the clocks and without influencing move selection.
-        for estimate, (win, draw, loss) in zip(move_values, record_outcomes(observations), strict=True):
-            estimate.update(p_win=win, p_draw=draw, p_loss=loss)
-        row.update(actions=actions, move_values=move_values)
-    return row
 
 
 def summarize(rows: list[dict]) -> dict:
@@ -229,75 +178,45 @@ def main(argv=None) -> int:
     parser.add_argument("--movetime-ms", type=int, default=1000)
     parser.add_argument("--grace-ms", type=int, default=1000)
     parser.add_argument("--pairs", type=int, default=50)
-    parser.add_argument("--pair-offset", type=int, default=0, help="skip this many deals from the seed before scheduling pairs")
     parser.add_argument("--concurrency", type=int, default=6, help="games at once in this process")
     parser.add_argument("--candidates", type=int, default=8)
     parser.add_argument("--c-scale", type=float, default=0.5)
-    parser.add_argument("--search-settings", type=Path, help="JSON with additional native SearchConfig fields")
-    budgets = parser.add_mutually_exclusive_group()
-    budgets.add_argument("--simulations", type=int, help="fixed simulations per move from device calibration")
-    budgets.add_argument("--initial-simulations", type=int, default=128, help="starting budget for adaptive timing")
+    parser.add_argument("--initial-simulations", type=int, default=128, help="our budget before any move is timed")
     parser.add_argument("--max-plies", type=int, default=600)
     parser.add_argument("--seed", type=int, default=20261129)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--cuda-graphs", action=argparse.BooleanOptionalAction, default=True,
                         help="reuse CUDA graphs for small search batches on a GPU")
-    parser.add_argument("--batch-inference", action="store_true", help="combine inference requests from simultaneous fixed-budget games")
-    parser.add_argument("--record-values", action="store_true",
-                        help="save action history and mover-side WDL and search values for our moves")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
-    if args.simulations is not None and args.simulations < args.candidates:
-        parser.error("--simulations must be at least --candidates")
-    if args.pair_offset < 0:
-        parser.error("--pair-offset must be nonnegative")
-    if args.batch_inference and (args.simulations is None or not args.cuda_graphs or args.concurrency < 2):
-        parser.error("--batch-inference needs fixed simulations, CUDA graphs and at least two concurrent games")
-    config = search_config(args.candidates, args.c_scale, args.max_plies, args.search_settings)
-    previous = [json.loads(line) for line in args.out.read_text().splitlines()] if args.out.exists() else []
-    if any(row.get("fixed_simulations") != args.simulations for row in previous):
-        parser.error("existing output uses a different search budget; use a separate --out")
-    if any(("move_values" in row) != args.record_values for row in previous):
-        parser.error("existing output uses a different value-recording setting; use a separate --out")
 
     device = torch.device(args.device)
     model = load_model(args.checkpoint, device, bf16_search=True)
-    record_outcomes = outcome_recorder(model, device) if args.record_values else None
     _load_library(_library_path())
+    config = SearchConfig(simulations=args.candidates, candidates=args.candidates, gumbel_scale=0.0,
+                          c_scale=args.c_scale, max_plies=args.max_plies)
     engine_config = EngineConfig.load(Path(args.engine))
     rng = random.Random(args.seed)
-    for _ in range(args.pair_offset):
-        rng.getrandbits(63)
     deals = [rng.getrandbits(63) for _ in range(args.pairs)]
-    done = {(row["deal"], row["our_color"]) for row in previous}
+    done = set()
+    if args.out.exists():
+        done = {(row["deal"], row["our_color"]) for row in map(json.loads, args.out.read_text().splitlines())}
     schedule = [(deal, color) for deal in deals for color in (0, 1) if (deal, color) not in done]
-    rate = (Budget(args.initial_simulations, 0.9 * args.movetime_ms / 1000, args.candidates)
-            if args.simulations is None else None)
+    rate = Budget(args.initial_simulations, 0.9 * args.movetime_ms / 1000, args.candidates)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     print(json.dumps(dict(event="start", games=len(schedule), skipped=len(done), movetime_ms=args.movetime_ms,
-                          concurrency=args.concurrency, fixed_simulations=args.simulations)), flush=True)
-    if args.batch_inference:
-        from .timed_batch import batched_move_evaluator
-
-        evaluator = batched_move_evaluator(model, device, config.batch_size)
-    else:
-        evaluator = move_evaluator(model, device, config.batch_size, cuda_graphs=args.cuda_graphs,
-                                   concurrency=args.concurrency)
-    with (evaluator as evaluate,
+                          concurrency=args.concurrency)), flush=True)
+    with (move_evaluator(model, device, config.batch_size, cuda_graphs=args.cuda_graphs) as evaluate,
           ThreadPoolExecutor(max_workers=args.concurrency) as pool, args.out.open("a") as out):
-        futures = [pool.submit(play, deal, color, args, evaluate, rate, config, engine_config, record_outcomes)
+        futures = [pool.submit(play, deal, color, args, evaluate, rate, config, engine_config)
                    for deal, color in schedule]
         for future in as_completed(futures):
             row = future.result()
-            if args.batch_inference:
-                row["batch_inference"] = True
             out.write(json.dumps(row) + "\n")
             out.flush()
-            log = {key: value for key, value in row.items() if key not in ("actions", "move_values")}
-            print(json.dumps(dict(event="game", rate=round(rate.value, 1) if rate else args.simulations, **log)), flush=True)
+            print(json.dumps(dict(event="game", rate=round(rate.value, 1), **row)), flush=True)
     rows = [json.loads(line) for line in args.out.read_text().splitlines()]
     print(json.dumps(dict(event="summary", checkpoint=args.checkpoint, movetime_ms=args.movetime_ms,
-                          fixed_simulations=args.simulations,
                           **summarize([r for r in rows if (r["deal"], r["our_color"]) in
                                        {(d, c) for d in deals for c in (0, 1)}]))), flush=True)
     return 0
