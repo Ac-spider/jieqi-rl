@@ -1,6 +1,7 @@
 #pragma once
 
 #include "selfplay_game.hpp"
+#include "root_reveals.hpp"
 
 #include <algorithm>
 #include <array>
@@ -93,6 +94,8 @@ struct Config {
     double adaptive_margin = 0.15;
     bool tactical = false;
     bool selfplay = true;
+    // Stratify the identities revealed by root moves of hidden pieces across worlds (see stratify_reveal).
+    bool stratified_reveals = false;
 
     void validate() const {
         full.validate();
@@ -236,7 +239,30 @@ public:
 
     int32_t winner() const { return slots_.front(); }
 
-    std::vector<double> policy_logits() const {
+    // Scores that complete unvisited actions with the raw network value. Halving
+    // ranks only visited candidates, where this common baseline cancels, and
+    // opening self-play samples from these scores.
+    std::vector<double> policy_logits() const { return completed_logits(baseline_); }
+
+    // The training target: unvisited actions take v_mix, the network value mixed
+    // with the prior-weighted mean of visited Q (Danihelka et al. 2022, eq. 33).
+    std::vector<double> target_logits() const {
+        double visits = 0, mass = 0, weighted = 0, total = 0;
+        for (const auto& edge : node_.edges) {
+            if (!edge.visits) continue;
+            visits += edge.visits;
+            mass += edge.prior;
+            weighted += edge.prior * edge.q();
+            total += edge.sum;
+        }
+        if (!visits) return completed_logits(baseline_);
+        // Priors of visited actions underflow to zero only for absurd logits; use their visit-weighted mean then.
+        const double mean = mass > 0 ? weighted / mass : total / visits;
+        return completed_logits((baseline_ + visits * mean) / (1 + visits));
+    }
+
+private:
+    std::vector<double> completed_logits(double completion) const {
         int32_t visits = 0;
         for (const auto& edge : node_.edges) visits = std::max(visits, edge.visits);
         const double scale = (config_.c_visit + visits) * config_.c_scale * 0.5;
@@ -245,12 +271,11 @@ public:
         auto scores = logits_;
         for (size_t slot = 0; slot < scores.size(); ++slot) {
             const auto& edge = node_.edges[slot];
-            if (edge.visits) scores[slot] += (edge.q() - baseline_) * scale;
+            if (edge.visits) scores[slot] += (edge.q() - completion) * scale;
         }
         return scores;
     }
 
-private:
     void rank(std::span<const double> scores) {
         std::sort(slots_.begin(), slots_.end(), [&](int32_t lhs, int32_t rhs) {
             const double left = scores[lhs] + noise_[lhs];
@@ -298,6 +323,10 @@ struct Root {
     std::span<const int32_t> block;
     size_t next_slot = 0;
     uint32_t next_world = 0;
+    double reveal_offset = -1;  // drawn on the first stratified reveal
+    uint64_t reveal_seed = 0;
+    RevealSchedule reveal_schedule;
+    std::unordered_map<int32_t, RevealReturns> reveal_returns;
     double baseline = 0;
     int32_t checkpoint_step = -1;
     int32_t shortcut = -1;
@@ -331,6 +360,7 @@ struct Job {
     Node* leaf;
     std::vector<PathStep> path;
     size_t block_slot = 0;
+    uint8_t reveal_kind = 0;
 
     void backup(double red_value) const {
         for (const auto& [node, index] : path) {
@@ -338,6 +368,16 @@ struct Job {
             ++edge.visits;
             ++node->total;
             edge.sum += node->turn ? -red_value : red_value;
+        }
+        if (reveal_kind) {
+            auto& root = *slot->root;
+            const auto index = path.front().slot;
+            const double value = root.node.turn ? -red_value : red_value;
+            const auto mean = root.reveal_returns[index].update(reveal_kind, value, slot->game.own_hidden_identities());
+            if (mean) {
+                auto& edge = root.node.edges[index];
+                edge.sum = edge.visits * *mean;
+            }
         }
         if (slot->trace) {
             auto& root = *slot->root;
@@ -607,6 +647,7 @@ private:
         const auto block_slot = root.next_slot++;
         int32_t choice = root.block[block_slot];
         Job job{&slot, nullptr, {}, block_slot};
+        if (config_.stratified_reveals) job.reveal_kind = stratify_reveal(root, game, node->edges[choice].action);
         job.path.reserve(8);
         ++simulations_;
         while (true) {
@@ -635,6 +676,21 @@ private:
             node = &known->second.node;
             choice = node->pick(config_.c_puct);
         }
+    }
+
+    uint8_t stratify_reveal(search_detail::Root& root, Game& game, int16_t action) {
+        const int from = action / 90;
+        if (!game.hidden(from)) return 0;
+        const auto& pool = game.own_hidden_identities();
+        if (std::count_if(pool.begin(), pool.end(), [](auto count) { return count > 0; }) < 2) return 0;
+        if (root.reveal_offset < 0) {
+            root.reveal_offset = rng_.uniform();
+            root.reveal_seed = rng_.next();
+        }
+        const auto kind = root.reveal_schedule.choose(pool, root.next_world, root.reveal_offset);
+        Rng swap(root.reveal_seed ^ (static_cast<uint64_t>(root.next_world) << 8) ^ static_cast<uint64_t>(from));
+        game.assign_dark(from, kind, swap);
+        return kind;
     }
 
     void finish_round() {
@@ -685,15 +741,19 @@ private:
             return result;
         }
         result.value = static_cast<float>(sum / root.node.total);
-        const auto scores = root.halving->policy_logits();
-        const double maximum = *std::max_element(scores.begin(), scores.end());
+        const auto target = root.halving->target_logits();
+        const double peak = *std::max_element(target.begin(), target.end());
         double denominator = 0;
-        for (const auto score : scores) denominator += std::exp(score - maximum);
-        for (size_t index = 0; index < scores.size(); ++index) {
-            result.policy[index] = static_cast<float>(std::exp(scores[index] - maximum) / denominator);
+        for (const auto score : target) denominator += std::exp(score - peak);
+        for (size_t index = 0; index < target.size(); ++index) {
+            result.policy[index] = static_cast<float>(std::exp(target[index] - peak) / denominator);
         }
-        const auto selected = config_.selfplay && result.ply < static_cast<uint32_t>(config_.opening_plies) &&
-                              config_.temperature > 0 ? sample_opening(scores, maximum) : root.halving->winner();
+        // Opening play keeps sampling the raw-value scores, so fixing the label does not also move the openings.
+        int32_t selected = root.halving->winner();
+        if (config_.selfplay && result.ply < static_cast<uint32_t>(config_.opening_plies) && config_.temperature > 0) {
+            const auto scores = root.halving->policy_logits();
+            selected = sample_opening(scores, *std::max_element(scores.begin(), scores.end()));
+        }
         result.selected = edges[selected].action;
         return result;
     }

@@ -49,9 +49,9 @@ class Match:
 
 def run(args) -> dict:
     device = torch.device(args.device)
-    models = [load_model(args.a, device), load_model(args.b, device)]
+    models = [load_model(path, device, bf16_search=True) for path in (args.a, args.b)]
     if args.a_value:
-        models[0] = HybridNet(models[0], load_model(args.a_value, device)).eval()
+        models[0] = HybridNet(models[0], load_model(args.a_value, device, bf16_search=True)).eval()
     players = [NetworkPlayer(model, device, args.mode, args.simulations, args.candidates, args.seed + index,
                              args.c_scale) for index, model in enumerate(models)]
     rng = random.Random(args.seed)

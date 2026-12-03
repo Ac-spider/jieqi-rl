@@ -409,3 +409,58 @@ def test_load_policy_state_can_add_critic_aux_without_changing_saved_heads():
         load_policy_state(upgraded, old_state | {key: full_state[key]})
     with pytest.raises(RuntimeError, match="critic_aux"):
         load_policy_state(old, full_state)
+
+
+def test_attention_bias_graft_preserves_the_checkpoint_then_learns():
+    base = PolicyValueNet(ModelConfig.small())
+    grafted = PolicyValueNet(replace(ModelConfig.small(), attention_bias=8))
+    assert load_policy_state(grafted, base.state_dict())
+    batch = encode_batch([position(), position(turn=1)])
+    with torch.no_grad():
+        expected = base(batch, include_outcome=True)
+        actual = grafted(batch, include_outcome=True)
+    for value, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(value, reference)
+    bias = grafted.attention_bias
+    tokens = torch.randn(2, 99, ModelConfig.small().width)
+    block = bias(tokens, 0)
+    assert block.shape == (2, ModelConfig.small().heads, 99, 99) and block.count_nonzero() == 0
+    logits, shaped, outcome = grafted(batch, include_outcome=True)
+    (logits.masked_fill(~torch.isfinite(logits), 0).sum() + shaped.sum() + outcome.sum()).backward()
+    assert bias.static.grad.abs().sum() > 0 and bias.generator.weight.grad.abs().sum() > 0
+    with torch.no_grad():
+        bias.static.normal_()
+        bias.generator.weight.normal_()
+        block = bias(tokens, 1)
+        changed = grafted(batch, include_outcome=True)
+    assert block[:, :, 90:].count_nonzero() == 0 and block[:, :, :, 90:].count_nonzero() == 0
+    # The static part depends only on the rank and file offset between two squares.
+    static = bias.static[1][:, bias.offsets]
+    torch.testing.assert_close(static[:, 0, 10], static[:, 20, 30])  # both one rank and one file apart
+    finite = torch.isfinite(expected[0])
+    assert not torch.allclose(changed[0][finite], expected[0][finite])
+
+
+def test_attention_bias_width_must_be_a_nonnegative_integer():
+    with pytest.raises(ValueError, match="Attention bias"):
+        replace(ModelConfig.small(), attention_bias=-1)
+
+
+def test_auxiliary_heads_score_absolute_moves_without_changing_core_outputs():
+    base = PolicyValueNet(ModelConfig.small())
+    grafted = PolicyValueNet(replace(ModelConfig.small(), auxiliary=True))
+    assert load_policy_state(grafted, base.state_dict())
+    batch = encode_batch([position(), position(turn=1)])
+    with torch.no_grad():
+        grafted.auxiliary.origins.load_state_dict(grafted.origins.state_dict())
+        grafted.auxiliary.destinations.load_state_dict(grafted.destinations.state_dict())
+        expected = base(batch, include_outcome=True)
+        logits, shaped, outcome, opponent, moves_left = grafted(batch, include_outcome=True, include_auxiliary=True)
+    for value, reference in zip((logits, shaped, outcome), expected, strict=True):
+        torch.testing.assert_close(value, reference)
+    assert opponent.shape == (2, ACTIONS) and moves_left.shape == (2,) and bool((moves_left > 0).all())
+    # With the policy projections copied, the opponent head scores every absolute move as the policy head does.
+    legal = torch.isfinite(logits)
+    torch.testing.assert_close(opponent[legal], logits[legal])
+    with pytest.raises(ValueError, match="Auxiliary"):
+        base(batch, include_auxiliary=True)

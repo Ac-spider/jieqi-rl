@@ -48,6 +48,48 @@ def scoped_cli_environment() -> dict[str, str]:
     return env
 
 
+# `inspire notebook exec` picks SSH for every non-H100/H200 notebook, but cpu-server reports
+# start_config.allow_ssh=false (its rtunnel proxy answers 404), so the CLI's ssh hangs until the timeout
+# (2026-11-29). The SDK's JupyterTerminal transport works; the SDK lives in the inspire uv-tool venv.
+INSPIRE_SDK_PYTHON = os.environ.get("INSPIRE_SDK_PYTHON", r"E:\AI3D\tools\uv-tools\inspire-skill\Scripts\python.exe")
+_NOTEBOOK_RUNNER = r"""
+import inspect, json, sys
+from inspire.sdk import InspireClient
+a = json.loads(sys.argv[1])
+try:
+    client = InspireClient(account=a["account"]) if a["account"] and "account" in inspect.signature(InspireClient).parameters else InspireClient()
+    r = client.notebooks.exec(a["notebook"], command=sys.stdin.read(), workspace=a["workspace"], transport="jupyter",
+                              timeout=a["timeout"])
+    rc, out = r.returncode, r.output or ""
+    if not r.completed:
+        rc, out = (rc or 124), out + "\n[notebook exec] command did not complete in time"
+except Exception as e:
+    rc, out = 1, f"[notebook exec] failed: {type(e).__name__}"
+sys.stdout.write(f"{rc}\n" + out.replace("\r", ""))
+"""
+
+
+def run_notebook_exec(argv, *, timeout=None, env=None, check=False, **_ignored) -> subprocess.CompletedProcess:
+    """Drop-in for subprocess.run(["inspire", "--account", A, "notebook", "exec", NB, "--workspace", W,
+    "--timeout", T, COMMAND], capture_output=True, text...) that runs COMMAND over JupyterTerminal.
+    Always returns text stdout; raises TimeoutExpired / CalledProcessError (with check) like subprocess.run."""
+    argv = list(argv)
+    def opt(name, default=None):
+        return argv[argv.index(name) + 1] if name in argv else default
+    spec = {"account": opt("--account"), "notebook": argv[argv.index("exec") + 1], "workspace": opt("--workspace"),
+            "timeout": float(opt("--timeout", 600))}
+    result = subprocess.run([INSPIRE_SDK_PYTHON, "-X", "utf8", "-c", _NOTEBOOK_RUNNER, json.dumps(spec)],
+                            input=argv[-1], capture_output=True, encoding="utf-8", errors="replace",
+                            env=env or scoped_cli_environment(), timeout=timeout)
+    rc, _, out = result.stdout.partition("\n")
+    if not rc.strip().lstrip("-").isdigit():  # the runner itself crashed; keep its traceback out of stdout
+        rc, out = str(result.returncode or 1), ""
+    done = subprocess.CompletedProcess(argv, int(rc), out, "")
+    if check and done.returncode:
+        raise subprocess.CalledProcessError(done.returncode, argv, output=out, stderr="")
+    return done
+
+
 class Platform(Inspire):
     def __init__(self, account: str, notebook: str):
         super().__init__(account, WORKSPACE)
@@ -90,7 +132,7 @@ class Platform(Inspire):
         remote = shlex.join(("env", "PYTHONDONTWRITEBYTECODE=1", "python", "-c", NOTEBOOK_PROBE,
                              action, run, gate, str(target), str(seed)))
         try:
-            result = subprocess.run(
+            result = run_notebook_exec(
                 ["inspire", "--account", self.account, "notebook", "exec", self.notebook,
                  "--workspace", "CPU资源空间", "--timeout", "35", remote],
                 capture_output=True, encoding="utf-8", errors="replace", env=scoped_cli_environment(), timeout=55,

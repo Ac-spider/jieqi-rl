@@ -138,3 +138,68 @@ def test_frozen_reference_kl_supervises_only_selfplay_outcome():
     torch.testing.assert_close(student.grad[0], .5 * (1 / 3 - probabilities[0]))
     assert not student.grad[1].count_nonzero()
     assert reference.grad is None
+
+
+def _searched_game(**changes):
+    """One Red-lost game of three plies; Red's first move flips the dark piece on square 0 with Q = .4."""
+    board = np.zeros((3, 90), np.uint8)
+    board[0, 0] = 15
+    arrays = {
+        "game": np.zeros(3, np.int32), "ply": np.arange(3), "black_to_move": np.array([False, True, False]),
+        "root_value": np.array([.1, -.2, .3], np.float32), "full": np.ones(3, bool),
+        "result": np.array([-1, 1, -1]), "capped": np.zeros(3, bool), "board": board,
+        "selected": np.array([9, 89 * 90 + 80, 10 * 90 + 19], np.int16),
+        "legal": np.array([9, 89 * 90 + 80, 10 * 90 + 19], np.int16), "legal_offsets": np.arange(4),
+        "action_q": np.array([.4, .5, .6], np.float16), "visits": np.array([10, 10, 10], np.uint16),
+        "policy": np.ones(3, np.float16),
+    }
+    arrays.update(changes)
+    return arrays
+
+
+def test_improved_root_value_weights_visited_q_by_the_improved_policy():
+    arrays = {
+        "root_value": np.array([.1, .2, 1.0, .3], np.float32), "legal_offsets": np.array([0, 3, 4, 6, 7]),
+        "action_q": np.array([.5, .1, np.nan, .9, .4, .2, .7], np.float16),
+        "visits": np.array([3, 1, 0, 5, 2, 2, 0], np.uint16),
+        "policy": np.array([.6, .2, .2, 1, .5, .5, 1], np.float16),
+    }
+    # Row 0 renormalises over its visited moves; row 2 is proven; row 3 has no visited move.
+    np.testing.assert_allclose(learner.improved_root_value(arrays), [(.6 * .5 + .2 * .1) / .8, .9, 1, .3],
+                               rtol=1e-3)
+
+
+def test_selected_q_and_chance_moves_read_the_played_move():
+    arrays = _searched_game(visits=np.array([10, 0, 10], np.uint16))
+    q = learner.selected_q(arrays)
+    np.testing.assert_allclose(q[[0, 2]], [.4, .6], rtol=1e-3)
+    assert np.isnan(q[1])
+    np.testing.assert_array_equal(learner.chance_moves(arrays), [True, False, False])
+    # Black's origin square 89 is stored at its mover-relative square 8.
+    board = np.zeros((3, 90), np.uint8)
+    board[1, 8] = 21
+    np.testing.assert_array_equal(learner.chance_moves(_searched_game(board=board)), [False, True, False])
+
+
+@pytest.mark.parametrize(("options", "expected"), [
+    # Lambda 0: the flip's target is exactly its searched expectation.
+    (dict(trace_lambda=0, result_weight=0), [.4, -.3, -1]),
+    # Lambda 1: the realised result minus the flip's luck (next root .2 for Red against Q .4).
+    (dict(trace_lambda=1, result_weight=0), [-.8, 1, -1]),
+    (dict(trace_lambda=.5, result_weight=1), [-.8, 1, -1]),
+])
+def test_luck_correction_replaces_the_realised_reveal_by_its_expectation(options, expected):
+    target = _targets(_searched_game(), mode="lambda", luck_correction=True, **options)
+    np.testing.assert_allclose(target[:, 0] - target[:, 2], expected, atol=1e-3)
+
+
+def test_luck_correction_changes_nothing_without_chance_moves():
+    arrays = _searched_game(board=np.zeros((3, 90), np.uint8))
+    plain = _targets(arrays, mode="lambda", trace_lambda=.7, result_weight=.25)
+    corrected = _targets(arrays, mode="lambda", trace_lambda=.7, result_weight=.25, luck_correction=True)
+    np.testing.assert_allclose(corrected, plain, atol=1e-6)
+
+
+def test_luck_correction_needs_lambda_targets():
+    with pytest.raises(ValueError):
+        learner.ValueTargets(mode="n-step", luck_correction=True)

@@ -39,6 +39,10 @@ class SearchConfig:
     adaptive_margin: float = 0.15
     batch_size: int = 128
     tactical: bool = False
+    # Root moves of hidden pieces reveal identities from a stratified sequence over the worlds of one search,
+    # rather than one independent draw per world, so few reveals per candidate no longer decide its Q by luck.
+    # Off by default so arenas and benchmarks keep the plain search unless they ask; self-play turns it on.
+    stratified_reveals: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +56,10 @@ class PlayedPosition:
     ply: int
     simulations: int
     checkpoint_step: int = -1
+    # Root visits per legal action, and the mover-side Q of each visited action (NaN when unvisited).
+    visits: np.ndarray | None = None
+    action_q: np.ndarray | None = None
+    actor_id: int = 0  # the root evaluator's weight digest, set by the self-play worker
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +147,10 @@ _PTR = ct.c_void_p
 _MAX_INT32 = 2**31 - 1
 _MAX_LEGAL = 16 * 17
 _ONGOING = 2
+# ABI 2 completes unvisited actions in the search policy with v_mix; ABI 1 used the raw network value.
+# ABI 3 adds stratified reveals for root moves of hidden pieces (SearchConfig.stratified_reveals).
+_ABI_VERSION = 3
+POLICY_TARGET_VERSION = 2
 
 
 class _Rows(ct.Structure):
@@ -166,7 +178,7 @@ class _Config(ct.Structure):
         ("max_plies", _INT32), ("batch_size", _INT32), ("full_fraction", ct.c_double),
         ("temperature", ct.c_double), ("c_visit", ct.c_double), ("c_scale", ct.c_double),
         ("gumbel_scale", ct.c_double), ("c_puct", ct.c_double), ("adaptive_margin", ct.c_double),
-        ("tactical", _UINT8), ("selfplay", _UINT8),
+        ("tactical", _UINT8), ("selfplay", _UINT8), ("stratified_reveals", _UINT8),
     ]
 
 
@@ -215,7 +227,7 @@ def _load_library(path: Path) -> ct.CDLL:
     lib = ct.CDLL(str(path))
     lib.js_abi_version.argtypes = []
     lib.js_abi_version.restype = _UINT32
-    if lib.js_abi_version() != 1:
+    if lib.js_abi_version() != _ABI_VERSION:
         raise RuntimeError(f"Incompatible self-play library {path}. Run python scripts/build_selfplay.py.")
 
     pointer = ct.POINTER
@@ -229,6 +241,7 @@ def _load_library(path: Path) -> ct.CDLL:
         "game_public": [_PTR, _PTR],
         "game_packed": [_PTR, ct.c_int, _PTR, _SIZE],
         "game_redeal": [_PTR, _UINT64, pointer(_PTR)],
+        "game_assign_dark": [_PTR, ct.c_int, _UINT8, _UINT64, pointer(_PTR)],
         "engine_create": [pointer(_Config), _UINT64, pointer(_PTR)],
         "engine_add_game": [_PTR, text, _UINT64, pointer(_UINT64)],
         "engine_add_search": [_PTR, _PTR, pointer(_Budget), _PTR, _SIZE, _UINT8, pointer(_UINT64)],
@@ -408,6 +421,17 @@ class FastGame(_Handle):
         self._call("redeal", self._open(), _seed(seed), ct.byref(world._handle))
         return world
 
+    def assign_dark(self, square: int, identity: int, seed: int = 0) -> FastGame:
+        """A copy where the mover's hidden piece on square has identity 1-6, swapped with another of its holders."""
+        world = type(self).__new__(type(self))
+        world._lib = self._lib
+        world._error = ct.create_string_buffer(512)
+        world._handle = _PTR()
+        world._cached_state = self._state()
+        self._call("assign_dark", self._open(), _integer(square, 0, 89, "square"),
+                   _integer(identity, 1, 6, "identity"), _seed(seed), ct.byref(world._handle))
+        return world
+
 
 SearchBlock = tuple[tuple[int, ...], int, tuple[float, ...]]
 
@@ -454,7 +478,7 @@ class FastEngine(_Handle):
             _integer(config.max_plies, 1, _MAX_INT32, "max_plies"),
             _integer(config.batch_size, 1, _MAX_INT32, "batch_size"), config.full_fraction,
             config.temperature, config.c_visit, config.c_scale, config.gumbel_scale, config.c_puct,
-            config.adaptive_margin, bool(config.tactical), bool(selfplay),
+            config.adaptive_margin, bool(config.tactical), bool(selfplay), bool(config.stratified_reveals),
         )
         if request_capacity is None:
             width = max(min(full.simulations, full.candidates), min(fast.simulations, fast.candidates))
@@ -467,7 +491,7 @@ class FastEngine(_Handle):
         self._position_rows = _RowBuffer(1)
         self._policy = np.empty(_MAX_LEGAL, dtype=np.float32)
         self._visits = np.empty(_MAX_LEGAL, dtype=np.int32)
-        self._action_q = None if selfplay else np.empty(_MAX_LEGAL, dtype=np.float64)
+        self._action_q = np.empty(_MAX_LEGAL, dtype=np.float64)
         self._finished_actions = np.empty(config.max_plies, dtype=np.int16) if selfplay else None
 
     def _check_slot(self) -> None:
@@ -548,7 +572,7 @@ class FastEngine(_Handle):
         self._call(
             "position", self._open(), ct.byref(self._position_rows.rows), ct.byref(info),
             self._policy.ctypes.data, self._visits.ctypes.data,
-            None if self._action_q is None else self._action_q.ctypes.data, ct.byref(found),
+            self._action_q.ctypes.data, ct.byref(found),
         )
         return info if found.value else None
 
@@ -566,9 +590,11 @@ class FastEngine(_Handle):
             row = EncodedBatch(self._position_rows, 1)[0]
             count = len(row.legal_actions)
             self._call(*pop_args)
+            visits = self._visits[:count].copy()
             positions.append(PlayedPosition(
                 row, self._policy[:count], info.value, bool(info.full), info.selected,
-                info.game_id, info.ply, int(self._visits[:count].sum()), checkpoint_step.value,
+                info.game_id, info.ply, int(visits.sum()), checkpoint_step.value,
+                visits, self._action_q[:count].astype(np.float32),
             ))
             self._position_rows = _RowBuffer(1)
             self._policy = np.empty(_MAX_LEGAL, dtype=np.float32)

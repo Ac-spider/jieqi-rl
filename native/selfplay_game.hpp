@@ -434,6 +434,52 @@ public:
         return result;
     }
 
+    bool hidden(int square) const {
+        return square >= 0 && square < 90 && position().board()[square].kind == game_detail::Kind::Dark;
+    }
+
+    // Identity counts (rook, horse, elephant, advisor, cannon, soldier) the mover cannot yet place among its own
+    // hidden pieces: its dark pieces on the board and its dark pieces the opponent captured unseen.
+    const std::array<std::uint8_t, 6>& own_hidden_identities() const { return pools_[turn()][turn()].candidates; }
+
+    // In a sampled world, give the mover's hidden piece on `square` the identity `kind` (1-6) by swapping with a
+    // uniformly chosen other hidden piece of the mover that holds it. Applied to a uniform redeal this yields a
+    // uniform redeal conditioned on the piece's identity, so every view stays consistent. A swapped capture is
+    // known to the opponent, whose pool and history hash follow the change as in redeal().
+    template<class Rng>
+    void assign_dark(int square, std::uint8_t kind, Rng& rng) {
+        using namespace game_detail;
+        const int mover = turn();
+        if (!hidden(square) || side(position().board()[square].color) != mover) {
+            throw std::invalid_argument("assign_dark needs one of the mover's hidden pieces");
+        }
+        if (kind < 1 || kind > 6) throw std::invalid_argument("assign_dark identity must be in [1, 6]");
+        const auto current = identities_[square];
+        if (current == kind) return;
+        std::array<int, 30> holders;  // board squares, or 90 + index of a captured piece
+        std::uint32_t count = 0;
+        for (const int other : starts[mover]) {
+            if (other != square && hidden(other) && identities_[other] == kind) holders[count++] = other;
+        }
+        for (int index = 0; index < captured_count_[mover]; ++index) {
+            if (identities_[captured_dark_[mover][index].square] == kind) holders[count++] = 90 + index;
+        }
+        if (!count) throw std::logic_error("no hidden piece holds the assigned identity");
+        const int holder = holders[count > 1 ? rng.below(count) : 0U];
+        if (holder < 90) {
+            identities_[holder] = current;
+        } else {
+            const auto capture = captured_dark_[mover][holder - 90];
+            identities_[capture.square] = current;
+            auto& theirs = pools_[1 - mover][mover];
+            ++theirs.candidates[kind - 1];
+            --theirs.candidates[current - 1];
+            history_hash_[1 - mover] += (static_cast<std::uint64_t>(current) - kind)
+                * capture_multiplier * event_weight(ply() - capture.ply);
+        }
+        identities_[square] = kind;
+    }
+
     template<class Rng>
     Game redeal(Rng& rng) const {
         using namespace game_detail;

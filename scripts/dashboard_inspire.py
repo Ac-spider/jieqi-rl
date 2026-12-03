@@ -17,7 +17,7 @@ from .dashboard_source import (
     DashboardSourceError, _decode_remote_payload, _encode_remote_payload, _read_history, _validate_options,
     read_evaluations,
 )
-from .inspire_jieqi_capacity import scoped_cli_environment
+from .inspire_jieqi_capacity import run_notebook_exec, scoped_cli_environment
 from .inspire_jieqi_queue import WORKSPACE
 from .monitor_training import MIN_GRACE_SECONDS, finite_values, json_safe, nonfinite, trend_warnings
 
@@ -73,8 +73,9 @@ def _remote_program():
 
 def _command(argv, timeout):
     try:
-        result = subprocess.run(argv, capture_output=True, encoding="utf-8", errors="replace", check=True,
-                                timeout=timeout, env=scoped_cli_environment())
+        run = run_notebook_exec if argv[3:5] == ["notebook", "exec"] else subprocess.run
+        result = run(argv, capture_output=True, encoding="utf-8", errors="replace", check=True,
+                     timeout=timeout, env=scoped_cli_environment())
     except (OSError, subprocess.SubprocessError):
         # The notebook bridge may print connection secrets. Never expose raw stdout/stderr.
         raise DashboardSourceError("Inspire dashboard read command failed") from None

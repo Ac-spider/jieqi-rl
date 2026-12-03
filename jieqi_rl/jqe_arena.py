@@ -37,11 +37,14 @@ class Match:
     capped: bool = False
 
 
-def load_model(path: str, device: torch.device) -> PolicyValueNet:
+def load_model(path: str, device: torch.device, *, bf16_search: bool = False) -> PolicyValueNet:
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     model = PolicyValueNet(ModelConfig(**checkpoint["model_config"]))
     load_policy_state(model, checkpoint["model"])
-    return model.to(device).eval()
+    model.to(device).eval()
+    if bf16_search:
+        model.prepare_bf16_search()
+    return model
 
 
 class NetworkPlayer:
@@ -114,7 +117,7 @@ class NetworkPlayer:
 
 def run(args) -> dict:
     device = torch.device(args.device)
-    player = NetworkPlayer(load_model(args.checkpoint, device), device, args.mode, args.simulations,
+    player = NetworkPlayer(load_model(args.checkpoint, device, bf16_search=True), device, args.mode, args.simulations,
                            args.candidates, args.seed, args.c_scale)
     rng = random.Random(args.seed)
     deals = [rng.getrandbits(63) for _ in range(args.pairs)]

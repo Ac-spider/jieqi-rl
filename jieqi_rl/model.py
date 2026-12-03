@@ -57,6 +57,10 @@ class ModelConfig:
     action_width: int = 128
     action_q_width: int = 0
     critic_aux: bool = False
+    # Hidden width of the geometric attention bias (Lc0 smolgen style) on board-to-board attention; 0 disables it.
+    attention_bias: int = 0
+    # Auxiliary training heads (opponent's reply, plies left); they do not change the policy or value outputs.
+    auxiliary: bool = False
 
     @classmethod
     def small(cls) -> ModelConfig:
@@ -73,10 +77,14 @@ class ModelConfig:
 
     def __post_init__(self) -> None:
         if any(getattr(self, field.name) <= 0 for field in fields(self)
-               if field.name not in {"action_q_width", "critic_aux"}):
+               if field.name not in {"action_q_width", "critic_aux", "attention_bias", "auxiliary"}):
             raise ValueError("Model dimensions and layer counts must be positive")
         if type(self.action_q_width) is not int or self.action_q_width < 0:
             raise ValueError("Action Q width must be a nonnegative integer")
+        if type(self.attention_bias) is not int or self.attention_bias < 0:
+            raise ValueError("Attention bias width must be a nonnegative integer")
+        if type(self.auxiliary) is not bool:
+            raise ValueError("Auxiliary heads must be enabled with a boolean")
         if type(self.critic_aux) is not bool:
             raise ValueError("Critic auxiliaries must be enabled with a boolean")
         if self.width % self.heads or self.history_width % self.history_heads:
@@ -201,6 +209,8 @@ class EncoderBlock(nn.Module):
         batch, length, width = tokens.shape
         qkv = self.qkv(self.attention_norm(tokens)).reshape(batch, length, 3, self.heads, width // self.heads)
         query, key, value = qkv.permute(2, 0, 3, 1, 4).unbind(0)
+        if key_mask is not None and key_mask.is_floating_point():
+            key_mask = key_mask.to(query.dtype)
         attended = F.scaled_dot_product_attention(query, key, value, attn_mask=key_mask)
         tokens = tokens + self.attention_out(attended.transpose(1, 2).reshape(batch, length, width))
         return tokens + self.ffn(self.ffn_norm(tokens))
@@ -288,6 +298,74 @@ class CriticAuxHead(nn.Module):
         return self.tactical(features).float(), self.material(features).float().tanh()
 
 
+class GeometricAttentionBias(nn.Module):
+    """Per-layer, per-head additive biases for board-to-board attention logits.
+
+    Two parts, both zero at initialisation so a grafted model computes exactly what its checkpoint did:
+    a static table indexed by the rank and file offset between two squares (mover-relative board order), and a
+    dynamic bias generated from the current board tokens through a small bottleneck, as Lc0's smolgen does. The
+    final generator is shared by all layers.
+    """
+
+    COMPRESSED = 8
+
+    def __init__(self, width: int, heads: int, layers: int, hidden: int) -> None:
+        super().__init__()
+        self.heads, self.hidden = heads, hidden
+        ranks, files = torch.arange(SQUARES) // 9, torch.arange(SQUARES) % 9
+        offsets = (ranks[:, None] - ranks[None, :] + 9) * 17 + (files[:, None] - files[None, :] + 8)
+        self.register_buffer("offsets", offsets, persistent=False)
+        self.static = nn.Parameter(torch.zeros(layers, heads, 19 * 17))
+        self.compress = nn.ModuleList(nn.Linear(width, self.COMPRESSED) for _ in range(layers))
+        self.summarise = nn.ModuleList(nn.Sequential(
+            nn.Linear(SQUARES * self.COMPRESSED, hidden), nn.GELU(), nn.LayerNorm(hidden),
+            nn.Linear(hidden, heads * hidden), nn.GELU(),
+        ) for _ in range(layers))
+        self.head_norm = nn.LayerNorm(hidden)
+        self.generator = nn.Linear(hidden, SQUARES * SQUARES, bias=False)
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        nn.init.zeros_(self.static)
+        for module in self.modules():
+            if module is not self and module is not self.generator and hasattr(module, "reset_parameters"):
+                module.reset_parameters()
+        nn.init.zeros_(self.generator.weight)
+
+    def forward(self, tokens: Tensor, layer: int) -> Tensor:
+        """Return a (batch, heads, tokens, tokens) bias; only the leading board-by-board block is nonzero."""
+        batch, length, _ = tokens.shape
+        board = tokens[:, :SQUARES]
+        compressed = self.compress[layer](board).reshape(batch, SQUARES * self.COMPRESSED)
+        summary = self.head_norm(self.summarise[layer](compressed).reshape(batch, self.heads, self.hidden))
+        dynamic = self.generator(summary).reshape(batch, self.heads, SQUARES, SQUARES)
+        bias = dynamic + self.static[layer][:, self.offsets]
+        return F.pad(bias, (0, length - SQUARES, 0, length - SQUARES))
+
+
+class AuxiliaryHeads(nn.Module):
+    """Training-only targets: the opponent's next move over every absolute origin-destination pair (KataGo's
+    opponent policy) and the plies left in the game, in hundreds (Lc0's moves-left head)."""
+
+    def __init__(self, width: int, action_width: int) -> None:
+        super().__init__()
+        self.origins = nn.Linear(width, action_width)
+        self.destinations = nn.Linear(width, action_width)
+        self.moves_left = nn.Sequential(nn.Linear(width, 128), nn.GELU(), nn.Linear(128, 1))
+
+    def reset_parameters(self) -> None:
+        for module in self.modules():
+            if module is not self and hasattr(module, "reset_parameters"):
+                module.reset_parameters()
+
+    def forward(self, absolute_board: Tensor, summary: Tensor) -> tuple[Tensor, Tensor]:
+        width = self.origins.out_features
+        with torch.autocast(device_type=absolute_board.device.type, enabled=False):
+            scores = torch.bmm(self.origins(absolute_board.float()), self.destinations(absolute_board.float())
+                               .transpose(1, 2)).flatten(1) * width ** -0.5
+        return scores, F.softplus(self.moves_left(summary).float()).squeeze(-1)
+
+
 class PolicyValueNet(nn.Module):
     """Shared board/history encoder with policy, WDL and optional move-value heads."""
 
@@ -310,6 +388,9 @@ class PolicyValueNet(nn.Module):
         self._reset_outcome()
         self.action_q = ActionValueHead(config.width, config.action_q_width) if config.action_q_width else None
         self.critic_aux = CriticAuxHead(config.width) if config.critic_aux else None
+        self.attention_bias = (GeometricAttentionBias(config.width, config.heads, config.layers, config.attention_bias)
+                               if config.attention_bias else None)
+        self.auxiliary = AuxiliaryHeads(config.width, config.action_width) if config.auxiliary else None
         squares = torch.arange(SQUARES)
         self.register_buffer("squares", squares, persistent=False)
         self.register_buffer("ranks", squares // 9, persistent=False)
@@ -321,6 +402,23 @@ class PolicyValueNet(nn.Module):
         self.outcome[0].reset_parameters()
         nn.init.zeros_(self.outcome[-1].weight)
         nn.init.zeros_(self.outcome[-1].bias)
+
+    def prepare_bf16_search(self) -> None:
+        """Precast the linear layers of an eval-only replica served under CUDA BF16 autocast."""
+        if self.training:
+            raise ValueError("BF16 search requires an evaluation replica")
+        device = self.piece_embedding.weight.device
+        # Older PyTorch reports BF16 storage support even on GPUs that emulate arithmetic.
+        cuda_version = torch.version.cuda
+        if (device.type != "cuda" or cuda_version is None or int(cuda_version.split(".")[0]) < 11
+                or torch.cuda.get_device_capability(device)[0] < 8):
+            return
+        # Autocast would round these same weights again on every search wave.
+        # Embeddings, normalization and residual additions keep their original precision.
+        self.requires_grad_(False)
+        for module in self.modules():
+            if isinstance(module, nn.Linear):
+                module.to(dtype=torch.bfloat16)
 
     def _policy(self, board: Tensor, black_to_move: Tensor, legal_actions: Tensor) -> Tensor:
         order = torch.where(black_to_move[:, None], self.flipped_squares, self.squares)
@@ -357,19 +455,23 @@ class PolicyValueNet(nn.Module):
     def forward(
         self, batch: ModelInput, *, include_outcome: bool = False, packed_policy: bool = False,
         value_only: bool = False, include_action_q: bool = False, include_critic_aux: bool = False,
+        include_auxiliary: bool = False,
     ) -> Tensor | tuple[Tensor, ...]:
         """Score moves and values, appending elected auxiliary heads after core outputs."""
         if include_action_q and (self.action_q is None or value_only):
             raise ValueError("Action Q requires an enabled head and a policy forward")
         if include_critic_aux and self.critic_aux is None:
             raise ValueError("Critic auxiliary heads are disabled")
+        if include_auxiliary and (self.auxiliary is None or value_only):
+            raise ValueError("Auxiliary heads require an enabled head and a policy forward")
         board = self.piece_embedding(batch.board)
         board = board + self.rank_embedding(self.ranks) + self.file_embedding(self.files)
         history = self.history_encoder(batch.history, batch.history_valid)
         global_token = self.global_embedding(batch.global_features).unsqueeze(1)
         tokens = torch.cat((board, global_token, history), dim=1)
-        for block in self.blocks:
-            tokens = block(tokens)
+        for layer, block in enumerate(self.blocks):
+            bias = self.attention_bias(tokens, layer) if self.attention_bias is not None else None
+            tokens = block(tokens, bias)
         tokens = self.output_norm(tokens)
         summary = tokens[:, SQUARES]
         if value_only:
@@ -395,6 +497,10 @@ class PolicyValueNet(nn.Module):
             outputs += (action_values,)
         if include_critic_aux:
             outputs += self.critic_aux(summary)
+        if include_auxiliary:
+            order = torch.where(batch.black_to_move[:, None], self.flipped_squares, self.squares)
+            absolute_board = board.gather(1, order[:, :, None].expand(-1, -1, board.shape[-1]))
+            outputs += self.auxiliary(absolute_board, summary)
         return outputs
 
 
@@ -403,7 +509,8 @@ def load_policy_state(model: PolicyValueNet, state: Mapping[str, Tensor]) -> boo
     expected = set(model.state_dict())
     supplied = set(state)
     missing = expected - supplied
-    heads = {"outcome": model.outcome, "action_q": model.action_q, "critic_aux": model.critic_aux}
+    heads = {"outcome": model.outcome, "action_q": model.action_q, "critic_aux": model.critic_aux,
+             "attention_bias": model.attention_bias, "auxiliary": model.auxiliary}
     missing_heads = set()
     optional = set()
     for name, head in heads.items():
@@ -422,6 +529,10 @@ def load_policy_state(model: PolicyValueNet, state: Mapping[str, Tensor]) -> boo
     if "critic_aux" in missing_heads:
         model.critic_aux.input.reset_parameters()
         model.critic_aux.reset_readouts()
+    if "attention_bias" in missing_heads:
+        model.attention_bias.reset_parameters()  # zero bias: the grafted model matches its checkpoint
+    if "auxiliary" in missing_heads:
+        model.auxiliary.reset_parameters()
     return "outcome" not in missing_heads
 
 

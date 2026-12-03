@@ -273,6 +273,114 @@ def test_redeal_identity_frequencies_match_the_python_sampler():
         assert np.sum((actual - expectation) ** 2 / expectation) < 30
 
 
+def _hidden_identities(world, view, opponent):
+    """The mover's hidden identities in a sampled world: dark pieces on the board and unseen captured ones."""
+    mark = "x" if view.turn else "X"
+    on_board = Counter(world.truth[square].upper() for square, piece in enumerate(view.board) if piece == mark)
+    packed = world.packed_history(opponent)
+    captured = Counter(
+        "RNBACP"[packed[index + 4] - 1] for index in range(0, len(view.packed_history), EVENT_BYTES)
+        if view.packed_history[index + 4] == UNKNOWN_CAPTURE and view.packed_history[index + 5]
+    )
+    return on_board, captured
+
+
+def test_assign_dark_sets_one_identity_and_keeps_every_view_consistent():
+    rng = Random(311)
+    assigned = swapped_captures = 0
+    for seed in (1, 71, 127, 502):
+        with Game(seed) as reference, FastGame(seed) as native:
+            for ply in range(100):
+                view = _lockstep(reference, native, both_views=True)
+                if not view.legal_actions:
+                    break
+                if ply % 9 == 1:
+                    opponent = 1 - view.turn
+                    mark = "x" if view.turn else "X"
+                    hidden = [square for square, piece in enumerate(view.board) if piece == mark]
+                    with native.redeal(rng.getrandbits(64)) as world:
+                        before = _hidden_identities(world, view, opponent)
+                        total = before[0] + before[1]
+                        for square in hidden[:3]:
+                            for kind in sorted(total):
+                                with world.assign_dark(square, "RNBACP".index(kind) + 1, rng.getrandbits(64)) as moved:
+                                    assert moved.truth[square].upper() == kind
+                                    after = _hidden_identities(moved, view, opponent)
+                                    assert after[0] + after[1] == total
+                                    swapped_captures += after[1] != before[1]
+                                    _check_sample(reference, native, moved, replay=assigned % 5 == 0)
+                                    assigned += 1
+                    _lockstep(reference, native, both_views=True)
+                action = action_code("b2b9") if ply == 0 else rng.choice(view.legal_actions)
+                reference.step(action)
+                native.step(action)
+    assert assigned >= 100
+    assert swapped_captures > 0
+    with FastGame(127) as native, pytest.raises(RuntimeError, match="hidden pieces"):
+        native.assign_dark(4, 1)  # the red king is not hidden
+
+
+@pytest.mark.parametrize("stratified", (True, False))
+def test_stratified_reveals_spread_one_piece_over_its_identities(stratified):
+    actions = {action_code("b2b3"), action_code("b2b4")}
+
+    def evaluator(rows):
+        logits = np.zeros((len(rows), max(len(row.legal_actions) for row in rows)), np.float32)
+        values = np.zeros(len(rows), np.float32)
+        for index, row in enumerate(rows):
+            if len(row.history):
+                values[index] = int(row.history[0, 3]) / 8 * (-1 if row.black_to_move else 1)
+            else:
+                logits[index, :len(row.legal_actions)] = [
+                    0 if action in actions else -np.inf for action in row.legal_actions
+                ]
+        return logits, values
+
+    config = SearchConfig(simulations=60, candidates=2, gumbel_scale=0, stratified_reveals=stratified)
+    search = FastSearch(evaluator, config, seed=77)
+    with FastGame(127) as native:
+        result = search.evaluate(native, record_trace=True)
+    assert result.simulations == 60
+    assert [world for _, world, _ in search.last_trace] == list(range(30))
+    kinds = Counter()
+    for _, _, (first, second) in search.last_trace:
+        assert first == second  # both candidates move the same cannon: one shared reveal per world
+        kinds[round(abs(first) * 8)] += 1
+    assert set(kinds) <= set(range(1, 7)) and sum(kinds.values()) == 30
+    if stratified:
+        # 30 worlds over the pool (2, 2, 2, 2, 2, 5) of 15: near-proportional counts (4, 4, 4, 4, 4, 10).
+        expected = {kind: 30 * (5 if kind == 6 else 2) / 15 for kind in range(1, 7)}
+        assert all(abs(kinds[kind] - expected[kind]) <= 1.5 for kind in expected), kinds
+
+
+def test_stratified_reveals_give_every_flip_candidate_the_same_identity_in_a_world():
+    # Two different hidden pieces (both cannons): with stratified reveals each world reveals one identity for both,
+    # common random numbers for the comparison; independent worlds draw them separately.
+    actions = {action_code("b2b3"), action_code("h2h3")}
+
+    def evaluator(rows):
+        logits = np.zeros((len(rows), max(len(row.legal_actions) for row in rows)), np.float32)
+        values = np.zeros(len(rows), np.float32)
+        for index, row in enumerate(rows):
+            if len(row.history):
+                values[index] = int(row.history[0, 3]) / 8 * (-1 if row.black_to_move else 1)
+            else:
+                logits[index, :len(row.legal_actions)] = [
+                    0 if action in actions else -np.inf for action in row.legal_actions
+                ]
+        return logits, values
+
+    shared = {}
+    for stratified in (True, False):
+        config = SearchConfig(simulations=40, candidates=2, gumbel_scale=0, stratified_reveals=stratified)
+        search = FastSearch(evaluator, config, seed=78)
+        with FastGame(127) as native:
+            search.evaluate(native, record_trace=True)
+        shared[stratified] = sum(first == second for _, _, (first, second) in search.last_trace)
+    assert shared[True] == 20
+    assert shared[False] < 20
+
+
 def _root_action(row, root_ply):
     origin, destination = map(int, row.history[root_ply, :2])
     if row.black_to_move:
@@ -482,6 +590,95 @@ def test_opening_temperature_samples_policy_then_returns_to_the_bracket_winner()
     assert selected[0] != selected[1]
 
 
+def _vmix_target(logits, value, visits, action_q, c_visit, c_scale, completion=None):
+    """Gumbel MuZero's completed-Q policy target, computed directly from the root statistics."""
+    prior = _softmax(np.asarray(logits, np.float64))
+    visits = np.asarray(visits, np.float64)
+    q = np.nan_to_num(np.asarray(action_q, np.float64))
+    seen = visits > 0
+    if completion is None:
+        mean = (prior[seen] * q[seen]).sum() / prior[seen].sum()
+        completion = (value + visits.sum() * mean) / (1 + visits.sum())
+    scale = (c_visit + visits.max()) * c_scale * 0.5
+    return _softmax(np.asarray(logits, np.float64) + np.where(seen, (q - completion) * scale, 0.0))
+
+
+def test_policy_target_completes_unvisited_actions_with_vmix():
+    # The searched best move has Q equal to the raw root value: the old target gave it no lift over unsearched moves.
+    best = action_code("a0a1")
+    with Game(127) as game:
+        actions = game.observe().legal_actions
+    logits = np.where(np.asarray(actions) == best, np.log(0.35 * (len(actions) - 1) / 0.65), 0.0)
+
+    def evaluator(rows):
+        packed = np.zeros((len(rows), max(len(row.legal_actions) for row in rows)), np.float32)
+        values = np.empty(len(rows), np.float32)
+        for i, row in enumerate(rows):
+            if len(row.history) == 0:
+                packed[i, :len(actions)] = logits
+                values[i] = 0.1
+            else:
+                v = 0.1 if _root_action(row, 0) == best else -0.1
+                values[i] = -v if row.black_to_move else v
+        return packed, values
+
+    config = SearchConfig(c_visit=50, c_scale=0.45, gumbel_scale=0, adaptive_margin=0)
+    with Game(127) as game:
+        result = FastSearch(evaluator, config).evaluate(
+            game, budget=RootBudget(96, 8, 96), noise=np.zeros(len(actions)))
+    slot = actions.index(best)
+    assert result.selected_action == best and result.visits[slot] == 28 and sum(result.visits) == 96
+    assert result.action_q[slot] == pytest.approx(0.1, abs=1e-6)
+    expected = _vmix_target(logits, 0.1, result.visits, [np.nan if q is None else q for q in result.action_q],
+                            config.c_visit, config.c_scale)
+    np.testing.assert_allclose(result.policy, expected, rtol=1e-5, atol=1e-8)
+    old = _vmix_target(logits, 0.1, result.visits, [np.nan if q is None else q for q in result.action_q],
+                       config.c_visit, config.c_scale, completion=0.1)
+    assert result.policy[slot] > old[slot] + 0.1
+
+
+def test_selfplay_harvests_root_statistics_and_opening_keeps_raw_value_sampling():
+    # Two strong-prior candidates are searched and both score Q = -0.5 against a raw root value of +0.5. The raw
+    # value scores give them almost no opening mass; the v_mix target gives them more than half.
+    config = SearchConfig(simulations=16, candidates=2, gumbel_scale=0, opening_plies=1, temperature=1,
+                          max_plies=1, c_scale=1.0, adaptive_margin=0)
+
+    def root_logits(width):
+        return np.where(np.arange(width) < 2, 5.0, 0.0)
+
+    positions = []
+    with FastEngine(config, capacity=50, seed=91) as engine:
+        started = 0
+        while started < 200 or engine.active_games:
+            while started < 200 and engine.active_games < engine.capacity:
+                engine.add_game(1000 + started)
+                started += 1
+            rows = engine.request()
+            if len(rows):
+                packed = np.zeros(rows.legal_actions.shape, np.float32)
+                values = np.empty(len(rows), np.float32)
+                for i, row in enumerate(rows):
+                    if len(row.history) == 0:
+                        packed[i, :len(row.legal_actions)] = root_logits(len(row.legal_actions))
+                        values[i] = 0.5
+                    else:
+                        values[i] = 0.5 if row.black_to_move else -0.5
+                engine.respond(packed, values)
+            positions.extend(engine.harvest()[0])
+    assert len(positions) == 200
+    searched = 0
+    for row in positions:
+        assert row.visits.tolist()[:2] == [8, 8] and row.visits.sum() == row.simulations == 16
+        np.testing.assert_allclose(row.action_q[:2], -0.5, atol=1e-6)
+        assert np.isnan(row.action_q[2:]).all()
+        width = len(row.observation.legal_actions)
+        expected = _vmix_target(root_logits(width), 0.5, row.visits, row.action_q, config.c_visit, config.c_scale)
+        np.testing.assert_allclose(row.policy, expected, rtol=1e-5, atol=1e-8)
+        assert row.policy[:2].sum() > 0.5
+        searched += row.selected_action in row.observation.legal_actions[:2]
+    assert searched <= 3
+
+
 def _check_offsets(values, offset, count, *, allow_empty=False):
     assert offset.dtype == np.int64 and offset.shape == (count + 1,)
     assert offset[0] == 0 and offset[-1] == len(values)
@@ -514,7 +711,7 @@ def test_worker_predictions_match_actor_on_mixed_history_lengths():
 
 
 def test_checkpoint_mtime_reloads_replaced_weights(tmp_path):
-    from jieqi_rl.selfplay import _load_checkpoint
+    from jieqi_rl.selfplay import _load_checkpoint, actor_digest
 
     config = ModelConfig.small()
     model = PolicyValueNet(config)
@@ -526,6 +723,13 @@ def test_checkpoint_mtime_reloads_replaced_weights(tmp_path):
     assert first.step == 17
     assert not first.model.training
     assert _load_checkpoint(path, device, first) is first
+    # The actor ID depends on the weights alone: a renamed copy with another step keeps it.
+    copy = tmp_path / "copy.pt"
+    torch.save(dict(payload, step=99), copy)
+    weights = payload["model"]
+    assert first.actor_id == actor_digest(weights, payload["model_config"]) == _load_checkpoint(copy, device, None).actor_id > 0
+    # The model config is part of the identity.
+    assert actor_digest(weights, dict(payload["model_config"], heads=99)) != first.actor_id
 
     key, parameter = next(iter(payload["model"].items()))
     payload["model"][key] = torch.full_like(parameter, 0.125)
@@ -540,6 +744,7 @@ def test_checkpoint_mtime_reloads_replaced_weights(tmp_path):
     assert second.mtime_ns == path.stat().st_mtime_ns
     torch.testing.assert_close(second.model.state_dict()[key], payload["model"][key])
     assert not torch.equal(first.model.state_dict()[key], second.model.state_dict()[key])
+    assert second.actor_id != first.actor_id
 
 
 def test_worker_writes_a_replayable_cpu_shard(tmp_path):
@@ -568,6 +773,17 @@ def test_worker_writes_a_replayable_cpu_shard(tmp_path):
         meta = json.loads(str(data["meta"]))
         arrays = {name: data[name] for name in data.files if name != "meta"}
     assert meta["format"] == "selfplay-1" and meta["checkpoint_step"] == 17
+    from jieqi_rl.learner import load_selfplay
+    from jieqi_rl.selfplay import _load_checkpoint
+    actor = _load_checkpoint(run / "last.pt", torch.device("cpu"), None).actor_id
+    assert meta["policy_target_version"] == int(arrays["policy_target_version"]) == 2
+    assert arrays["actor_id"].dtype == np.int64 and (arrays["actor_id"] == actor).all()
+    assert arrays["visits"].dtype == np.uint16 and arrays["action_q"].dtype == np.float16
+    assert len(arrays["visits"]) == len(arrays["action_q"]) == len(arrays["legal"])
+    sums = np.add.reduceat(arrays["visits"].astype(np.int64), arrays["legal_offsets"][:-1])
+    assert sums.tolist() == np.where(arrays["full"], 5, 2).tolist()
+    assert np.array_equal(np.isnan(arrays["action_q"]), arrays["visits"] == 0)
+    assert (load_selfplay(path)["target_version"] == 2).all()
     assert arrays["policy"].dtype == np.float16
     assert arrays["root_value"].dtype == np.float16
     assert arrays["selected"].dtype == np.int16

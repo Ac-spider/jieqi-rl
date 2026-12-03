@@ -1,0 +1,353 @@
+/* 揭棋对弈页（/jieqi/play）的全部样式。自带重置和配色，不依赖科研仪表盘的 styles.css / replay.css。
+   配色、字体、棋盘棋子和入口三页（portal/assets/portal.css）、附魔台同一套：象牙白、陶土橙、衬线标题。
+   深色跟随系统或 localStorage board.theme（和全站共用）。深色变量写了两份，改配色两处一起改。
+   本地跑 play_server 时 /fonts/ 拿不到，会退回系统字体，布局不受影响。 */
+:root {
+  --bg: #FAF9F5; --surface: #FFFFFF; --sunk: #F0EEE6; --sunk2: #F5F4EE; --hover: rgba(31,30,29,.05);
+  --fg: #1F1E1D; --fg2: #3D3D3A; --dim: #73726C; --faint: #A09E96;
+  --line: #E8E6DC; --line2: #DAD8CE;
+  --accent: #D97757; --accent-strong: #C96442; --accent-soft: rgba(217,119,87,.12);
+  --ok: #5E8C61; --warn: #B7791F; --bad: #B5473A;
+  --shadow: 0 1px 2px rgba(31,30,29,.04), 0 6px 20px rgba(31,30,29,.05);
+  --lift: 0 2px 4px rgba(31,30,29,.04), 0 14px 36px rgba(31,30,29,.1);
+  --lift2: 0 3px 6px rgba(31,30,29,.05), 0 26px 60px rgba(31,30,29,.14);
+  --board: #F4EDDE; --board2: #EFE6D2; --board-line: #C6B393; --board-edge: #E0D1B0;
+  --pc-face: #FDFAF2; --pc-hi: #FFFFFF; --pc-lo: #D9CDB4; --pc-back: #E7DAC0; --pc-back2: #D8C8A7; --pc-carve: #AD9C78;
+  --pc-ink: #35332E; --pc-red: #C05A3C;
+  --grain: .5;
+  --spark: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2024%2024'%3E%3Cg%20fill='%23000'%3E%3Cpath%20transform='rotate%280%2012%2012%29'%20d='M11.25%2012L10.75%202.35A1.25%201.25%200%200%201%2013.25%202.35L12.75%2012Z'/%3E%3Cpath%20transform='rotate%2833%2012%2012%29'%20d='M11.25%2012L10.85%204.55A1.15%201.15%200%200%201%2013.15%204.55L12.75%2012Z'/%3E%3Cpath%20transform='rotate%2861%2012%2012%29'%20d='M11.25%2012L10.75%203.05A1.25%201.25%200%200%201%2013.25%203.05L12.75%2012Z'/%3E%3Cpath%20transform='rotate%2891%2012%2012%29'%20d='M11.25%2012L10.85%204.15A1.15%201.15%200%200%201%2013.15%204.15L12.75%2012Z'/%3E%3Cpath%20transform='rotate%28120%2012%2012%29'%20d='M11.25%2012L10.75%202.55A1.25%201.25%200%200%201%2013.25%202.55L12.75%2012Z'/%3E%3Cpath%20transform='rotate%28151%2012%2012%29'%20d='M11.25%2012L10.85%204.85A1.15%201.15%200%200%201%2013.15%204.85L12.75%2012Z'/%3E%3Cpath%20transform='rotate%28179%2012%2012%29'%20d='M11.25%2012L10.75%202.85A1.25%201.25%200%200%201%2013.25%202.85L12.75%2012Z'/%3E%3Cpath%20transform='rotate%28211%2012%2012%29'%20d='M11.25%2012L10.85%203.95A1.15%201.15%200%200%201%2013.15%203.95L12.75%2012Z'/%3E%3Cpath%20transform='rotate%28240%2012%2012%29'%20d='M11.25%2012L10.75%202.45A1.25%201.25%200%200%201%2013.25%202.45L12.75%2012Z'/%3E%3Cpath%20transform='rotate%28270%2012%2012%29'%20d='M11.25%2012L10.85%204.65A1.15%201.15%200%200%201%2013.15%204.65L12.75%2012Z'/%3E%3Cpath%20transform='rotate%28299%2012%2012%29'%20d='M11.25%2012L10.75%203.15A1.25%201.25%200%200%201%2013.25%203.15L12.75%2012Z'/%3E%3Cpath%20transform='rotate%28330%2012%2012%29'%20d='M11.25%2012L10.85%203.85A1.15%201.15%200%200%201%2013.15%203.85L12.75%2012Z'/%3E%3Ccircle%20cx='12'%20cy='12'%20r='2.3'/%3E%3C/g%3E%3C/svg%3E");
+  --serif: "Source Serif 4 Variable", "Noto Serif SC Variable", ui-serif, Georgia, "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", "SimSun", serif;
+  --sans: "Inter Variable", system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  --ease: cubic-bezier(.32,.72,0,1);
+  --spring: cubic-bezier(.2,.9,.3,1.15);
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #262624; --surface: #30302E; --sunk: #1C1B1A; --sunk2: #2C2B28; --hover: rgba(245,244,238,.06);
+    --fg: #F5F4EE; --fg2: #DEDCD1; --dim: #A6A39A; --faint: #75736C;
+    --line: rgba(245,244,238,.09); --line2: rgba(245,244,238,.16);
+    --accent-soft: rgba(217,119,87,.18); --ok: #8DB88F; --warn: #DDA74F; --bad: #E08070;
+    --shadow: 0 1px 2px rgba(0,0,0,.2), 0 6px 20px rgba(0,0,0,.2);
+    --lift: 0 2px 4px rgba(0,0,0,.25), 0 14px 36px rgba(0,0,0,.38);
+    --lift2: 0 3px 6px rgba(0,0,0,.3), 0 26px 60px rgba(0,0,0,.45);
+    --board: #33302A; --board2: #2E2B26; --board-line: #5F5547; --board-edge: #403A31;
+    --pc-face: #453F36; --pc-hi: #554D42; --pc-lo: #2C2821; --pc-back: #524839; --pc-back2: #423A2F; --pc-carve: #9D8E74;
+    --pc-ink: #EDE7D8; --pc-red: #E28A6A;
+    --grain: .35;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #262624; --surface: #30302E; --sunk: #1C1B1A; --sunk2: #2C2B28; --hover: rgba(245,244,238,.06);
+  --fg: #F5F4EE; --fg2: #DEDCD1; --dim: #A6A39A; --faint: #75736C;
+  --line: rgba(245,244,238,.09); --line2: rgba(245,244,238,.16);
+  --accent-soft: rgba(217,119,87,.18); --ok: #8DB88F; --warn: #DDA74F; --bad: #E08070;
+  --shadow: 0 1px 2px rgba(0,0,0,.2), 0 6px 20px rgba(0,0,0,.2);
+  --lift: 0 2px 4px rgba(0,0,0,.25), 0 14px 36px rgba(0,0,0,.38);
+  --lift2: 0 3px 6px rgba(0,0,0,.3), 0 26px 60px rgba(0,0,0,.45);
+  --board: #33302A; --board2: #2E2B26; --board-line: #5F5547; --board-edge: #403A31;
+  --pc-face: #453F36; --pc-hi: #554D42; --pc-lo: #2C2821; --pc-back: #524839; --pc-back2: #423A2F; --pc-carve: #9D8E74;
+  --pc-ink: #EDE7D8; --pc-red: #E28A6A;
+  --grain: .35;
+  color-scheme: dark;
+}
+:root[data-theme="light"] { color-scheme: light; }
+
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+[hidden] { display: none !important; }
+html { background: var(--bg); color: var(--fg); -webkit-text-size-adjust: 100%; }
+body { min-height: 100vh; min-height: 100dvh; font-family: var(--sans); font-size: 15px; line-height: 1.55;
+  -webkit-font-smoothing: antialiased; -webkit-tap-highlight-color: transparent; overflow-x: hidden; }
+a { color: inherit; text-decoration: none; }
+button, select, input { font: inherit; color: inherit; }
+button { background: none; border: 0; cursor: pointer; }
+h1, h2, h3 { font-weight: 400; }
+::selection { background: var(--accent-soft); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+svg.i { width: 17px; height: 17px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.small { font-size: 13px; }
+.muted { color: var(--dim); }
+
+/* 背景：两团很淡的暖色 + 纸纹。不要给它加动画：这是一层铺满视口的渐变，顶栏又是 backdrop-filter，
+   一动就得每帧重画整层再重算一次模糊，dpr2 下实测整页掉到 30 帧（2026-11-29 量的，见 AGENTS.md）。*/
+body::before, body::after { content: ""; position: fixed; z-index: -1; pointer-events: none; }
+body::before { inset: -25vmax;
+  background:
+    radial-gradient(40vmax 40vmax at 20% 14%, color-mix(in srgb, var(--accent) 10%, transparent), transparent 62%),
+    radial-gradient(34vmax 34vmax at 84% 80%, color-mix(in srgb, var(--accent) 6%, transparent), transparent 60%); }
+body::after { inset: 0; opacity: var(--grain); background-size: 170px 170px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='170' height='170'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='170' height='170' filter='url(%23n)' opacity='.055'/%3E%3C/svg%3E"); }
+@keyframes rise { from { opacity: 0; transform: translateY(12px); } }
+@keyframes fade { from { opacity: 0; } }
+@keyframes pop { 0% { transform: scale(.6); opacity: 0; } 70% { transform: scale(1.06); } 100% { transform: scale(1); } }
+@keyframes spin { to { transform: rotate(360deg); } }
+@keyframes breathe { 0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 45%, transparent); } 60% { box-shadow: 0 0 0 5px transparent; } }
+@keyframes landed { from { transform: scale(1.14); } }
+/* 居中那两块用这个：关键帧里带上 translate，否则会把定位用的 transform 盖掉 */
+@keyframes popc { 0% { transform: translate(-50%, -50%) scale(.72); opacity: 0; } 70% { transform: translate(-50%, -50%) scale(1.04); } 100% { transform: translate(-50%, -50%) scale(1); } }
+
+/* ---------- 顶栏 ---------- */
+.top { position: sticky; top: 0; z-index: 9; display: flex; align-items: center; gap: 8px; height: 58px;
+  padding: 0 max(18px, env(safe-area-inset-right)) 0 max(18px, env(safe-area-inset-left));
+  background: color-mix(in srgb, var(--bg) 78%, transparent); -webkit-backdrop-filter: blur(14px) saturate(1.4); backdrop-filter: blur(14px) saturate(1.4);
+  animation: fade .5s ease both; }
+.top::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 1px;
+  background: linear-gradient(90deg, transparent, var(--line) 12%, var(--line) 88%, transparent); }
+.top .grow { flex: 1; }
+.ghost { display: inline-flex; align-items: center; gap: 7px; height: 36px; padding: 0 12px; border-radius: 10px; color: var(--fg2); font-size: 14px;
+  transition: background .2s, color .2s, transform .15s var(--spring); }
+.ghost:hover { background: var(--hover); color: var(--fg); }
+.ghost:active { transform: scale(.95); }
+.ghost.icon { width: 36px; padding: 0; justify-content: center; }
+.top > :first-child { margin-left: -6px; }
+
+/* ---------- 版心 ---------- */
+/* 版心、栏宽、卡片规格都跟门面页（portal/assets/portal.css 的 .jq / .demo / .card）对齐：
+   两个页面是同一件东西的两步，尺度不一样就会像两个站。 */
+.play-page { width: min(100% - 36px, 1140px); margin: 0 auto; padding: clamp(16px, 3vh, 30px) 0 calc(48px + env(safe-area-inset-bottom)); }
+.masthead { display: flex; align-items: center; justify-content: space-between; gap: 16px; animation: rise .7s var(--ease) both; }
+.masthead h1 { display: flex; align-items: center; gap: .36em; font-family: var(--serif); font-size: clamp(27px, 3.4vw, 36px); letter-spacing: -.02em; line-height: 1.1; }
+.emblem { width: 1.80em; height: 1.80em; border-radius: 50%; display: grid; place-items: center; flex: none;
+  background: radial-gradient(118% 118% at 32% 26%, var(--pc-hi), var(--pc-face) 56%, var(--pc-lo) 100%); color: var(--pc-red);
+  box-shadow: inset 0 0 0 .07em currentColor, inset 0 0 0 .14em var(--pc-face), inset 0 0 0 .185em color-mix(in srgb, currentColor 42%, transparent),
+    inset 0 -.085em .115em rgba(0,0,0,.1), 0 .055em .14em rgba(31,30,29,.2);
+  font-family: var(--serif); font-weight: 600; font-size: .55em; line-height: 1; padding-bottom: .04em; }
+.title-block { display: grid; gap: 4px; }
+.replay-run { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; color: var(--dim); font-size: 13px; }
+.run-label { font-weight: 500; color: var(--fg2); }
+
+/* 对局设置 */
+.play-settings { display: grid; grid-template-columns: minmax(0, 1.4fr) repeat(3, minmax(0, 1fr)) auto auto; align-items: end; gap: 12px;
+  margin-top: 18px; padding: 14px 16px; border-radius: 17px; background: var(--surface); border: 1px solid var(--line); box-shadow: var(--shadow);
+  animation: rise .7s var(--ease) .08s both; }
+.play-settings label { display: grid; gap: 5px; min-width: 0; }
+.play-settings label > span { color: var(--dim); font-size: 12px; }
+.play-page select, .play-page input[type="text"] {
+  width: 100%; min-width: 0; height: 38px; padding: 0 11px; border-radius: 10px; border: 1px solid var(--line2);
+  background: var(--sunk2); color: var(--fg); font-size: 13.5px; outline: none; transition: border-color .2s, box-shadow .2s, background .2s; }
+.play-page select { appearance: none; padding-right: 32px; cursor: pointer;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' fill='none' stroke='%2373726C' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6.5 8 10.5 12 6.5'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 10px center; }
+.play-page select:hover, .play-page input[type="text"]:hover { background: var(--sunk); }
+.play-page select:focus, .play-page input[type="text"]:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.play-page select:disabled { opacity: .5; cursor: default; }
+.play-page input::placeholder { color: var(--faint); }
+
+/* 按钮 */
+.play-page button:not(.board-cell):not(.ghost) {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 38px; padding: 0 15px; border-radius: 10px;
+  border: 1px solid var(--line2); background: var(--surface); color: var(--fg2); font-size: 13.5px;
+  transition: background .2s, border-color .2s, color .2s, transform .14s var(--spring), box-shadow .25s; }
+.play-page button:not(.board-cell):not(.ghost):hover:not(:disabled) { background: var(--hover); border-color: var(--line2); color: var(--fg); }
+.play-page button:not(.board-cell):not(.ghost):active:not(:disabled) { transform: scale(.96); }
+.play-page button:not(.board-cell):not(.ghost):disabled { opacity: .45; cursor: default; }
+.play-page button.replay-primary:not(:disabled) { background: var(--fg); border-color: var(--fg); color: var(--bg); font-weight: 500; box-shadow: var(--shadow); }
+.play-page button.replay-primary:not(:disabled):hover { background: var(--fg); color: var(--bg); opacity: .9; box-shadow: var(--lift); }
+
+#play-resource-note, #play-status { margin-top: 10px; color: var(--dim); font-size: 13px; }
+#play-status[data-state="error"] { color: var(--bad); }
+#play-status[data-state="running"]::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 7px;
+  border-radius: 50%; background: var(--accent); color: var(--accent); vertical-align: middle;
+  animation: breathe 1.8s ease-in-out infinite; }
+#play-status:empty { display: none; }
+
+/* ---------- 两栏 ---------- */
+.replay-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 330px); gap: clamp(18px, 3vw, 30px); align-items: start;
+  margin-top: clamp(16px, 2.6vh, 24px); }
+/* 棋盘不套卡：门面页的演示棋盘就是直接坐在页面上的，这边再套一张比棋盘宽一大截的白卡，
+   两页看着就不是一个东西了（2026-11-29 用户：“明显大了一点，有点奇怪”）。*/
+.replay-stage { display: grid; gap: 16px; animation: rise .8s var(--ease) .14s both; }
+.replay-result.is-thinking::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor;
+  color: var(--accent-strong); animation: breathe 1.8s ease-in-out infinite; }
+.replay-result { display: inline-flex; align-items: center; gap: 7px; height: 26px; padding: 0 12px; border-radius: 99px;
+  background: var(--accent-soft); color: var(--accent-strong); font-size: 12.5px; font-weight: 500; flex: none; animation: fade .4s ease both; }
+.replay-board-area { display: grid; }
+
+/* ---------- 棋盘 ---------- */
+/* 几何不能动：.board-shell 是 9/10，.board-grid 是 9×10 铺满，格心正好落在 SVG 的交叉点上 */
+/* 宽度三选一取最小：栏宽、472 上限、按视口高度算出来的那个值（棋盘 9:10，所以 ×.9）。
+   472 = 9 × 52.5：门面页的板也是 520 宽，但它的网格横跨 9.9 格（`.board` 有 padding、viewBox 是 9.9/11.1），
+   一格 52.5；对弈页是 9 格铺满整块板，同样 520 一格就成了 57.8——格距大 10%、棋子大 7%，
+   这是“明显大了一点”的第二个来源（2026-11-29 两边各量了一次）。缩板最安全，几何关系一点不动。
+   最后那条是为了一屏能看全棋盘和下面的按钮，笔记本上不用滚；max(260px) 兜住横屏手机那种很矮的视口。
+   别改成给 .board-shell 设 max-height：宽度是定值时 aspect-ratio 会被压扁，SVG 的交叉点就和格心对不上了。*/
+.board-shell { position: relative; width: min(100%, max(260px, min(472px, calc((100svh - var(--chrome, 424px)) * .9))));
+  aspect-ratio: 9 / 10; margin-inline: auto; container-type: inline-size;
+  border-radius: 18px; isolation: isolate; background: linear-gradient(168deg, var(--board) 0%, var(--board2) 100%);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--board-line) 55%, transparent), inset 0 1px 0 rgba(255,255,255,.4), var(--lift2);
+  animation: pop .8s var(--spring) .2s both; }
+.board-shell::before { content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none; opacity: .5; z-index: 0;
+  background: repeating-linear-gradient(94deg, transparent 0 7px, color-mix(in srgb, var(--board-line) 13%, transparent) 7px 8px, transparent 8px 19px); }
+.board-lines, .board-grid { position: absolute; inset: 0; width: 100%; height: 100%; }
+.board-lines { pointer-events: none; z-index: 1; }
+.board-ink { fill: none; stroke: var(--board-line); stroke-width: 2.4; stroke-linecap: square; }
+.board-frame { stroke-width: 4; opacity: .85; }
+.board-river { fill: color-mix(in srgb, var(--board-line) 92%, var(--fg)); opacity: .85;
+  font-family: var(--serif); font-size: 40px; font-weight: 500; letter-spacing: 14px; text-anchor: middle; }
+.board-grid { display: grid; grid-template: repeat(10, minmax(0, 1fr)) / repeat(9, minmax(0, 1fr)); z-index: 2; }
+.board-cell { position: relative; display: grid; min-width: 0; min-height: 0; place-items: center; padding: 0; border: 0; background: none; }
+.board-cell:disabled { cursor: default; }
+.board-cell.is-movable { cursor: pointer; }
+/* 刚走过的两格：角标 */
+.board-cell:is(.is-origin, .is-destination)::after { content: ""; position: absolute; inset: 9%; z-index: 1; border-radius: 4px; pointer-events: none;
+  background:
+    linear-gradient(var(--accent), var(--accent)) left top / 32% 2px no-repeat,
+    linear-gradient(var(--accent), var(--accent)) left top / 2px 32% no-repeat,
+    linear-gradient(var(--accent), var(--accent)) right top / 32% 2px no-repeat,
+    linear-gradient(var(--accent), var(--accent)) right top / 2px 32% no-repeat,
+    linear-gradient(var(--accent), var(--accent)) left bottom / 32% 2px no-repeat,
+    linear-gradient(var(--accent), var(--accent)) left bottom / 2px 32% no-repeat,
+    linear-gradient(var(--accent), var(--accent)) right bottom / 32% 2px no-repeat,
+    linear-gradient(var(--accent), var(--accent)) right bottom / 2px 32% no-repeat;
+  opacity: .8; animation: fade .3s ease both; }
+.board-cell.is-selected .board-piece { box-shadow: inset 0 0 0 1.5px currentColor, inset 0 0 0 3.5px var(--pc-face),
+  inset 0 0 0 4.6px color-mix(in srgb, currentColor 40%, transparent), 0 0 0 3px var(--accent), 0 3px 6px rgba(31,30,29,.26); }
+/* 能走到的点：空格一个圆点，有子就套一个圈 */
+.board-cell.is-target { cursor: pointer; }
+.board-cell.is-target::before { content: ""; position: absolute; z-index: 3; width: 25%; aspect-ratio: 1; border-radius: 50%;
+  background: color-mix(in srgb, var(--accent) 75%, transparent); pointer-events: none; animation: pop .3s var(--spring) both; }
+.board-cell.is-target:has(.board-piece)::before { width: 92%; background: transparent; border: 2.5px solid var(--accent); }
+.board-cell.is-hint::before { content: ""; position: absolute; inset: 3%; z-index: 0; border-radius: 50%; border: 2px dashed var(--warn); opacity: .9; }
+@media (hover: hover) { .board-cell.is-movable:hover .board-piece { transform: translateY(-4%) scale(1.05); } }
+
+/* 刚走过的那一步：起点一个空心圈 + 一条线，画在棋子下面，留到下一步 */
+.board-trail:not(.on) { display: none; }
+.trail-line { fill: none; stroke: var(--accent); stroke-width: 9; stroke-linecap: round; opacity: .4; }
+.trail-ring { fill: none; stroke: var(--accent); stroke-width: 7; opacity: .55; transform-box: fill-box; transform-origin: center; }
+/* 落子荡开的一圈 */
+.board-ripple { position: absolute; left: 4%; top: 4%; width: 92%; aspect-ratio: 1; z-index: 1; pointer-events: none;
+  border-radius: 50%; border: 2px solid var(--accent); }
+
+/* 棋子：象牙白的子，双圈刻字；暗子是木头色的背面，中间一枚刻进去的星芒 */
+/* 绝对定位：走子动画里被吃的子和吃它的子会同时待在一个格子里，在流里会互相挤开 */
+.board-piece { position: relative; z-index: 2; display: inline-grid; place-items: center; flex: 0 0 auto;
+  width: 86%; aspect-ratio: 1; border-radius: 50%;   /* 占格 .86，和门面页 .pc 的 .861 一样 */
+  background: radial-gradient(118% 118% at 32% 26%, var(--pc-hi), var(--pc-face) 55%, var(--pc-lo) 100%); color: var(--pc-ink);
+  box-shadow: inset 0 0 0 1.5px currentColor, inset 0 0 0 3.5px var(--pc-face), inset 0 0 0 4.6px color-mix(in srgb, currentColor 40%, transparent),
+    inset 0 -2px 3px rgba(0,0,0,.09), 0 2px 3px rgba(31,30,29,.24);
+  font-family: var(--serif); font-weight: 600; font-size: clamp(.85rem, 5cqi, 1.7rem); line-height: 1; padding-bottom: .04em;
+  transition: transform .25s var(--spring), box-shadow .25s; }
+.board-cell > .board-piece { position: absolute; left: 7%; top: 7%; }   /* (100 − 86) / 2 */
+/* 走子的那一枚抬起来：盖过别的子，影子拉长 */
+.board-cell > .board-piece[data-anim] { z-index: 6; }
+.board-cell > .board-piece[data-anim="move"] { box-shadow: inset 0 0 0 1.5px currentColor, inset 0 0 0 3.5px var(--pc-face),
+  inset 0 0 0 4.6px color-mix(in srgb, currentColor 40%, transparent), inset 0 -2px 3px rgba(0,0,0,.09), 0 7px 14px rgba(31,30,29,.3); }
+.board-cell > .board-piece[data-anim="gone"] { z-index: 3; }
+/* 刚翻开：亮一圈 */
+.board-piece.is-fresh::after { content: ""; position: absolute; inset: -13%; border-radius: 50%; border: 2px solid var(--accent);
+  animation: reveal .85s var(--ease) both; }
+@keyframes reveal { from { transform: scale(.72); opacity: 0; } 35% { opacity: .9; } to { transform: scale(1.06); opacity: 0; } }
+.board-piece[data-side="red"] { color: var(--pc-red); }
+.board-piece.is-dark { color: transparent;
+  background: radial-gradient(118% 118% at 30% 24%, color-mix(in srgb, var(--pc-back) 72%, var(--pc-hi)), var(--pc-back) 52%, var(--pc-back2) 100%);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--pc-carve) 55%, transparent), inset 0 0 0 2.5px color-mix(in srgb, var(--pc-hi) 45%, transparent),
+    inset 0 -2px 3px rgba(0,0,0,.1), 0 2px 3px rgba(31,30,29,.22); }
+.board-piece.is-dark::after { content: ""; position: absolute; width: 44%; height: 44%; background: var(--pc-carve); opacity: .62;
+  -webkit-mask: var(--spark) center / contain no-repeat; mask: var(--spark) center / contain no-repeat; }
+.board-piece.is-dark[data-side="red"]::after { background: color-mix(in srgb, var(--pc-red) 55%, var(--pc-carve)); }
+/* 终局显示真身时，原本是暗子的加一圈虚线 */
+.board-piece.was-dark { outline: 2px dashed color-mix(in srgb, var(--accent) 70%, transparent); outline-offset: 2px; }
+
+.board-files, .board-ranks { position: absolute; display: flex; align-items: center; color: var(--faint); font-size: 11px;
+  font-variant-numeric: tabular-nums; line-height: 1; pointer-events: none; }
+.board-files { top: calc(100% + 7px); inset-inline: 0; }
+.board-files > span { flex: 1 1 0; text-align: center; }
+.board-ranks { inset-block: 0; right: calc(100% + 7px); flex-direction: column; width: 14px; }
+.board-ranks > span { display: grid; flex: 1 1 0; place-items: center; }
+.board-grid[data-flipped="true"] ~ .board-files { flex-direction: row-reverse; }
+.board-grid[data-flipped="true"] ~ .board-ranks { flex-direction: column-reverse; }
+.board-note { position: absolute; z-index: 4; top: 50%; left: 50%; width: max-content; max-width: 90%; padding: 9px 14px;
+  transform: translate(-50%, -50%); border-radius: 11px; border: 1px solid var(--line); background: var(--surface); color: var(--fg2);
+  font-size: 13px; text-align: center; box-shadow: var(--lift); animation: popc .4s var(--spring) both; }
+.board-note:empty { display: none; }
+
+/* 翻开什么子的选择框 */
+.play-picker { position: absolute; z-index: 6; top: 50%; left: 50%; display: grid; gap: 12px; width: min(92%, 352px); padding: 16px;
+  transform: translate(-50%, -50%); border: 1px solid var(--line); border-radius: 16px; background: var(--surface); box-shadow: var(--lift2);
+  text-align: center; animation: popc .35s var(--spring) both; }
+.play-picker p { font-family: var(--serif); font-weight: 500; font-size: 15.5px; }
+.play-picker-options { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.play-page .play-picker-options button { display: grid; justify-items: center; gap: 3px; min-width: 58px; height: auto; padding: 8px 6px; border-radius: 12px; }
+.play-picker-options .board-piece { width: 38px; font-size: 1.15rem; animation: none; }
+.play-picker-options small { color: var(--dim); font-size: 11.5px; }
+
+/* 棋盘下面的按钮 */
+.play-controls, .replay-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px;
+  width: min(100%, 520px); margin-inline: auto; }
+.play-toggle { display: flex; align-items: center; gap: 7px; color: var(--dim); font-size: 13px; cursor: pointer; }
+.play-toggle input { accent-color: var(--accent); width: 15px; height: 15px; }
+
+/* ---------- 右栏 ---------- */
+.replay-details { display: grid; gap: 14px; align-content: start; animation: rise .8s var(--ease) .2s both; }
+.replay-details > section { padding: 15px 16px; border-radius: 17px; background: var(--surface); border: 1px solid var(--line); box-shadow: var(--shadow); }
+.replay-details h2 { display: flex; align-items: center; gap: 7px; font-family: var(--sans); font-size: 12px; font-weight: 600;
+  letter-spacing: .08em; text-transform: uppercase; color: var(--faint); }
+
+.play-eval { display: grid; gap: 9px; margin-top: 12px; }
+.play-eval-bar { display: flex; height: 11px; overflow: hidden; border-radius: 99px; background: var(--sunk); box-shadow: inset 0 0 0 1px var(--line); }
+.play-eval-bar > span { flex: 1 1 0; transition: flex-grow .45s var(--ease); }
+#play-bar-win { background: var(--pc-red); }
+#play-bar-draw { background: color-mix(in srgb, var(--fg) 24%, transparent); }
+#play-bar-loss { background: color-mix(in srgb, var(--fg) 62%, transparent); }
+#play-eval-text { font-variant-numeric: tabular-nums; color: var(--fg2); }
+#play-eval-note, #play-counters { color: var(--dim); font-size: 12.5px; line-height: 1.6; }
+#play-hint-text { margin-top: 10px; color: var(--accent-strong); font-size: 13px; line-height: 1.6; }
+#play-hint-text:empty { display: none; }
+
+.capture-row { display: grid; grid-template-columns: 76px minmax(0, 1fr); align-items: start; gap: 10px; margin-top: 12px; }
+.capture-row h3 { color: var(--dim); font-size: 12.5px; font-weight: 500; padding-top: 4px; }
+.capture-tray { display: flex; flex-wrap: wrap; gap: 5px; min-height: 28px; }
+.capture-tray:empty::after { content: "—"; color: var(--faint); font-size: 13px; }
+.capture-tray .board-piece { width: 27px; height: 27px; font-size: 13px; animation: none; }
+
+.replay-moves { max-height: 232px; overflow: auto; margin-top: 10px; list-style: none; scrollbar-width: thin; }
+.replay-moves .list-empty { color: var(--faint); font-size: 13px; padding: 4px 2px; }
+.play-move { display: flex; gap: 10px; padding: 6px 2px; border-top: 1px solid var(--line); font-size: 13px; font-variant-numeric: tabular-nums;
+  animation: rise .35s var(--ease) both; }
+.replay-moves li:first-child .play-move { border-top: 0; }
+.play-move > span:first-child { min-width: 66px; color: var(--faint); }
+.play-move > span:last-child { color: var(--fg2); }
+.play-move[data-side="red"] > span:last-child { color: var(--pc-red); font-weight: 500; }
+
+/* 还没开局时右栏只放“怎么玩”，开局后换成估值 / 已吃 / 着法。
+   判据是棋盘上有没有子（限定在 .board-grid 里：选子框和已吃托盘里也有 .board-piece）。*/
+.play-guide ul { list-style: none; display: grid; gap: 9px; margin-top: 11px; }
+.play-guide li { color: var(--dim); font-size: 13px; line-height: 1.65; }
+.play-guide b { display: inline-block; height: 19px; padding: 0 7px; margin-right: 7px; border-radius: 6px; background: var(--sunk);
+  color: var(--fg2); font-family: var(--serif); font-weight: 500; font-size: 12px; line-height: 19px; vertical-align: 1px; }
+.play-guide em { font-style: normal; color: var(--fg2); }
+.play-page:not(:has(.board-grid .board-piece)) .replay-details > section:not(.play-guide) { display: none; }
+.play-page:not(:has(.board-grid .board-piece)) .replay-result { display: none; }
+.play-page:has(.board-grid .board-piece) .play-guide { display: none; }
+
+/* 本地跑（不是托管）时才显示的东西，由 play.js 控制 hidden */
+/* 用 !important：上面按钮那条 .play-page button:not(...):not(...) 的权重比这条高，不加会盖掉 */
+.play-page:not([data-kind="real"]) .play-real-only,
+.play-page[data-kind="real"] .play-ai-only { display: none !important; }
+@media (min-width: 981px) {
+  .play-page[data-hosted="true"] .play-settings { grid-template-columns: minmax(0, 1.5fr) repeat(3, minmax(0, 1fr)) auto; }
+}
+
+@media (max-width: 980px) {
+  /* 一栏了，棋盘不用再给右栏让高度 */
+  .play-page { --chrome: 300px; }
+  /* 还没开局时“怎么玩”排到棋盘前面：一栏下它在最底下，第一次进来的人要滑过整块棋盘才看得到 */
+  .play-page:not(:has(.board-grid .board-piece)) .replay-details { order: -1; }
+  .replay-layout { grid-template-columns: minmax(0, 1fr); }
+  .replay-details { max-width: 560px; width: 100%; margin-inline: auto; }
+  .replay-moves { max-height: 220px; }
+}
+@media (max-width: 720px) {
+  .play-settings { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 13px; }
+  .play-settings > button { grid-column: 1 / -1; }
+  .play-page[data-hosted="true"] .play-settings { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  /* 手机上手指点得着：控件回到 42 */
+  .play-page select, .play-page input[type="text"], .play-page button:not(.board-cell):not(.ghost) { height: 42px; font-size: 14px; }
+  .board-ranks { display: none; }
+  .masthead h1 { font-size: 25px; }
+  .top .label { display: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}

@@ -88,7 +88,9 @@ int request_rows(js_engine* engine, const js_rows* output, size_t* rows, bool yi
 
 extern "C" {
 
-uint32_t js_abi_version() { return 1; }
+// Version 2 completes unvisited actions in the policy target with v_mix instead of the raw network value.
+// Version 3 adds js_config.stratified_reveals and js_game_assign_dark.
+uint32_t js_abi_version() { return 3; }
 
 int js_game_create(const char* setup, js_game** output, char* error, size_t error_size) {
     return guarded(error, error_size, [&] {
@@ -160,6 +162,17 @@ int js_game_redeal(const js_game* game, uint64_t seed, js_game** output, char* e
     });
 }
 
+int js_game_assign_dark(const js_game* game, int square, uint8_t kind, uint64_t seed, js_game** output,
+                        char* error, size_t error_size) {
+    return guarded(error, error_size, [&] {
+        require(game, output);
+        selfplay::Rng rng(seed);
+        auto world = game->game;
+        world.assign_dark(square, kind, rng);
+        *output = new js_game{std::move(world)};
+    });
+}
+
 int js_engine_create(const js_config* config, uint64_t seed, js_engine** output,
                      char* error, size_t error_size) {
     return guarded(error, error_size, [&] {
@@ -168,7 +181,8 @@ int js_engine_create(const js_config* config, uint64_t seed, js_engine** output,
                                 config->opening_plies, config->max_plies, config->batch_size,
                                 config->full_fraction, config->temperature, config->c_visit, config->c_scale,
                                 config->gumbel_scale, config->c_puct, config->adaptive_margin,
-                                config->tactical != 0, config->selfplay != 0}, seed);
+                                config->tactical != 0, config->selfplay != 0,
+                                config->stratified_reveals != 0}, seed);
     });
 }
 

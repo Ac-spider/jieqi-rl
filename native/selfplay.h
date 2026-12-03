@@ -51,6 +51,7 @@ typedef struct js_config {
     int32_t opening_plies, max_plies, batch_size;
     double full_fraction, temperature, c_visit, c_scale, gumbel_scale, c_puct, adaptive_margin;
     uint8_t tactical, selfplay;
+    uint8_t stratified_reveals; /* stratify identities revealed by root moves of hidden pieces */
 } js_config;
 
 typedef struct js_position {
@@ -85,6 +86,9 @@ JS_API int js_game_packed(const js_game* game, int viewer, uint8_t* output, size
                           char* error, size_t error_size);
 JS_API int js_game_redeal(const js_game* game, uint64_t seed, js_game** output,
                           char* error, size_t error_size);
+/* Copies a (sampled) game with the mover's hidden piece on square given identity kind (1-6). */
+JS_API int js_game_assign_dark(const js_game* game, int square, uint8_t kind, uint64_t seed, js_game** output,
+                               char* error, size_t error_size);
 
 JS_API int js_engine_create(const js_config* config, uint64_t seed, js_engine** output,
                             char* error, size_t error_size);

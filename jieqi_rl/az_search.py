@@ -130,14 +130,31 @@ class _RootHalving:
     quality: GumbelQuality | None = None
 
     def policy_logits(self) -> NDArray[np.float64]:
-        # Complete unvisited actions with the unsearched root value. Use the fixed
-        # WDL interval rather than magnifying arbitrarily small differences with
-        # a position-specific min/max range.
+        """Ranking scores: unvisited actions complete with the raw network value, which cancels among candidates."""
+        return self._completed_logits(self.baseline)
+
+    def target_logits(self) -> NDArray[np.float64]:
+        """Training target: unvisited actions take v_mix (Danihelka et al. 2022, eq. 33)."""
+        visits = mass = weighted = total = 0.0
+        for prior, value_sum, count in zip(self.node.priors, self.node.value_sums, self.node.visits, strict=True):
+            if count:
+                visits += count
+                mass += prior
+                weighted += prior * (value_sum / count)
+                total += value_sum
+        if not visits:
+            return self._completed_logits(self.baseline)
+        mean = weighted / mass if mass > 0 else total / visits
+        return self._completed_logits((self.baseline + visits * mean) / (1 + visits))
+
+    def _completed_logits(self, completion: float) -> NDArray[np.float64]:
+        # Use the fixed WDL interval rather than magnifying arbitrarily small
+        # differences with a position-specific min/max range.
         scale = (self.c_visit + max(self.node.visits)) * self.c_scale * 0.5
         if not math.isfinite(scale):
             raise ValueError("Gumbel Q transformation scale must be finite")
         improvements = np.asarray([
-            (total / visits - self.baseline) * scale if visits else 0.0
+            (total / visits - completion) * scale if visits else 0.0
             for total, visits in zip(self.node.value_sums, self.node.visits, strict=True)
         ])
         return self.logits + improvements
@@ -233,7 +250,7 @@ class _RootHalving:
         assert self.winner is not None
         return SearchResult(
             self.node.actions, tuple(self.node.visits), self.node.mean_value(),
-            tuple(_softmax(self.policy_logits()).tolist()), self.node.actions[self.winner],
+            tuple(_softmax(self.target_logits()).tolist()), self.node.actions[self.winner],
             self.node.action_values(), quality=self.quality,
         )
 

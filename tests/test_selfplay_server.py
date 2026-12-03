@@ -8,7 +8,8 @@ from pathlib import Path
 from random import Random
 import subprocess
 import sys
-from threading import Event, enumerate as active_threads
+from threading import Event, Thread, enumerate as active_threads
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -60,6 +61,98 @@ def _worker_args(run, output):
         "--max-plies", "3", "--batch-size", "8", "--max-batch-rows", "16",
         "--batch-wait-ms", "1", "--device", "cpu", "--seed", "994",
     ]
+
+
+def test_worker_accepts_compiled_pipeline_and_rejects_explicit_graph_capture(tmp_path, monkeypatch):
+    settings = []
+    monkeypatch.setattr(selfplay, "_run_worker", lambda args, _: settings.append(args))
+    flags = [*_worker_args(tmp_path, tmp_path / "out"), "--device", "cuda", "--compile", "--inference-pipeline"]
+    assert selfplay.main(flags) == 0
+    assert settings[0].compile and settings[0].inference_pipeline
+    with pytest.raises(SystemExit):
+        selfplay.main([*flags, "--cuda-graphs"])
+
+
+def test_adaptive_batching_requires_the_cuda_pipeline(tmp_path, monkeypatch):
+    settings = []
+    monkeypatch.setattr(selfplay, "_run_worker", lambda args, _: settings.append(args))
+    flags = [*_worker_args(tmp_path, tmp_path / "out"), "--adaptive-batching", "--device", "cuda"]
+    with pytest.raises(SystemExit):
+        selfplay.main(flags)
+    assert selfplay.main([*flags, "--inference-pipeline"]) == 0
+    assert settings[0].adaptive_batching
+
+
+def test_adaptive_pipeline_uses_available_lanes_and_delivers_the_original_checkpoint(monkeypatch):
+    first = selfplay._Checkpoint((1, 2, 3), 10, "first", 100)
+    second = selfplay._Checkpoint((4, 2, 3), 11, "second", 200)
+    state = selfplay._WorkerState(1)
+    args = SimpleNamespace(inference_pipeline=True, adaptive_batching=True, max_batch_rows=11,
+                           compile=False, cuda_graphs=False, graph_row_multiple=16,
+                           graph_legal_multiple=8, graph_cache_size=2, threads=6, batch_wait_ms=30_000)
+    server = selfplay._InferenceServer(state, first, torch.device("cuda"), args)
+    clock = selfplay.time.monotonic()
+    requests = [[lane] * 2 for lane in range(6)]
+    works = [selfplay._InferenceRequest(request, clock) for request in requests]
+    server.pending.extend(works)
+    batches = []
+    completed = []
+    final_batch_finished = Event()
+
+    class Evaluator:
+        def __init__(self, *args, **kwargs):
+            self.queries = [0, 0]
+
+        def submit(self, model, requests):
+            index = len(batches)
+            if index == 0:
+                server.offer_checkpoint(second)
+            batches.append((model, requests))
+            return index, len(requests)
+
+        def ready(self, submitted):
+            index, _ = submitted
+            self.queries[index] += 1
+            return self.queries[index] >= 2 + index
+
+        def finish(self, submitted):
+            index, count = submitted
+            completed.append(index)
+            if index == 1:
+                final_batch_finished.set()
+            return [(np.zeros((2, 1)), np.zeros(2)) for _ in range(count)]
+
+    monkeypatch.setattr(selfplay, "_BatchEvaluator", Evaluator)
+    thread = Thread(target=state.run, args=(server.serve,))
+    thread.start()
+    try:
+        # The last batch has no waiting successor and must still complete promptly.
+        assert final_batch_finished.wait(2)
+    finally:
+        state.close()
+        thread.join(timeout=2)
+    assert not thread.is_alive()
+    assert state.error is None
+    assert batches == [("first", requests[:5]), ("second", requests[5:])]
+    assert completed == [0, 1]
+    assert [work.reply[2] for work in works] == [0] * 5 + [1]
+    assert server.labels == [(10, 100), (11, 200)]
+    assert (server.stats().rows, server.stats().requests) == (12, 6)
+
+
+def test_batch_row_cap_keeps_older_requests_ahead_of_smaller_requests():
+    state = selfplay._WorkerState(1)
+    checkpoint = selfplay._Checkpoint((1, 2, 3), 10, None)
+    args = SimpleNamespace(max_batch_rows=4, batch_wait_ms=5)
+    server = selfplay._InferenceServer(state, checkpoint, torch.device("cuda"), args)
+    arrived = selfplay.time.monotonic()
+    works = [selfplay._InferenceRequest([None] * rows, arrived) for rows in (3, 2, 1)]
+    server.pending.extend(works)
+
+    first, rows, _, _ = server._next_batch(3, ready=lambda: True)
+    assert (first, rows) == (works[:1], 3)
+    second, rows, _, _ = server._next_batch(3, ready=lambda: True)
+    assert (second, rows) == (works[1:], 3)
 
 
 def test_merged_predictions_preserve_each_requests_packed_order(single_torch_thread):
@@ -176,6 +269,7 @@ def test_lanes_refill_across_shards_and_resume_numbering(checkpoint, tmp_path, m
     for path in shards:
         meta, arrays = _read_replayable_shard(path)
         assert meta["checkpoint_step"] == 17
+        assert (meta["compile"], meta["cuda_graphs"], meta["inference_pipeline"]) == (False, False, False)
         assert len(arrays["game_seed"]) == 5
         assert np.all(arrays["checkpoint_step"] == 17)
         seeds.update(map(int, arrays["game_seed"]))
