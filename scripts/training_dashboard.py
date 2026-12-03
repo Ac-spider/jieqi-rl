@@ -240,7 +240,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", help="path to the training run")
     parser.add_argument("--remote-repo", help="remote repository path")
-    parser.add_argument("--ssh-command", help="command prefix reaching the host, for example 'ssh node5'")
+    parser.add_argument("--ssh-command", help="command prefix reaching the host, for example 'ssh gpu-host'")
     parser.add_argument("--inspire-state", type=Path, help="local capacity-watch state for the running Inspire job")
     parser.add_argument("--source-label", help="display name for the data source")
     parser.add_argument("--expected-iterations", type=int)

@@ -17,7 +17,7 @@ def test_failed_refresh_retains_last_good_snapshot():
             raise result
         return result
 
-    feed = LiveFeed(fetch, 600, "node5", "league", None)
+    feed = LiveFeed(fetch, 600, "gpu-host", "league", None)
     worker = Thread(target=feed.collect, daemon=True)
     worker.start()
     try:
@@ -38,7 +38,7 @@ def test_failed_refresh_retains_last_good_snapshot():
 
 
 def test_http_routes_only_expose_dashboard_and_same_origin_refresh():
-    feed = LiveFeed(lambda: {}, 15, "node5", "test", None)
+    feed = LiveFeed(lambda: {}, 15, "gpu-host", "test", None)
     handler = partial(DashboardHandler, feed=feed)
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
         worker = Thread(target=server.serve_forever, daemon=True)
@@ -53,7 +53,7 @@ def test_http_routes_only_expose_dashboard_and_same_origin_refresh():
         try:
             status, body = request("GET", "/api/status")
             assert status == 200
-            assert json.loads(body)["source"] == "node5"
+            assert json.loads(body)["source"] == "gpu-host"
             assert request("GET", "/")[0] == 200
             assert request("GET", "/replay")[0] == 200
             assert json.loads(request("GET", "/api/replay/reports")[1]) == {"reports": []}
@@ -70,7 +70,7 @@ def test_http_routes_only_expose_dashboard_and_same_origin_refresh():
 
 
 def test_large_history_is_compressed_and_unmodified_status_requires_no_body():
-    feed = LiveFeed(lambda: {}, 15, "node5", "test", None)
+    feed = LiveFeed(lambda: {}, 15, "gpu-host", "test", None)
     feed.snapshot = {"history": [{"iteration": i, "notes": "position" * 60} for i in range(1, 20)]}
     handler = partial(DashboardHandler, feed=feed)
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:

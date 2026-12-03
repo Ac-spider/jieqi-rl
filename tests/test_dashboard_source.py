@@ -132,7 +132,7 @@ def test_no_device_sample_when_npu_smi_times_out(monkeypatch):
 
 def test_remote_refresh_is_single_ssh_with_quoted_arguments_and_stdin_code(tmp_path, monkeypatch):
     calls = []
-    prefix = ["wsl", "-d", "Ubuntu", "--", "./node5.sh"]
+    prefix = ["wsl", "-d", "Ubuntu", "--", "./gpu-host.sh"]
     remote_root = "/srv/chess project"
     remote_run = "runs/challenger'; touch bad"
 
